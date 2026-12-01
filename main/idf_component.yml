@@ -1,0 +1,6 @@
+dependencies:
+  espressif/cjson: "^1.7.19"
+  espressif/esp_codec_dev: "1.5.11"
+  espressif/esp_lvgl_port: "2.9.2"
+  espressif/esp_lcd_st77922: "2.1.1"
+  lvgl/lvgl: "^9.2.0"

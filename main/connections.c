@@ -1,0 +1,534 @@
+#include "connections.h"
+#include "tdq5/tdq5.h"
+#if __has_include("tdq5/local_address.h")
+#include "tdq5/local_address.h"
+#endif
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "esp_check.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_wifi.h"
+#include "nvs_flash.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_hs.h"
+#include "host/ble_gatt.h"
+#include "host/util/util.h"
+
+static const char *TAG = "connections";
+static SemaphoreHandle_t lock;
+static net_view_t views[2];
+static char target[2][42];
+static uint8_t own_addr_type;
+static uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
+static TickType_t connected_at;
+static bool selected_tdq5;
+static bool selected_own;
+static unsigned link_id;
+static tdq5_channel_t plug_channels[TDQ5_CHANNEL_COUNT];
+static int previous_channel;
+static bool inspecting_services;
+enum { TDQ5_PID = 38622, MI_SERVICE = 0xfe95, MESH_PROV = 0x1827, MESH_PROXY = 0x1828 };
+static bool has_mi_service, has_proxy, has_provisioning;
+static uint16_t mi_start, mi_end;
+static unsigned mi_characteristics;
+static bool is_own_plug(uint8_t type, const uint8_t address[6])
+{
+#ifdef TDQ5_OWN_ADDRESS_LE
+    static const uint8_t own_address[6] = TDQ5_OWN_ADDRESS_LE;
+    return type == BLE_ADDR_PUBLIC && memcmp(address, own_address, sizeof(own_address)) == 0;
+#else
+    return false;
+#endif
+}
+
+static void set_locked(radio_t radio, net_phase_t phase, const char *text)
+{
+    views[radio].phase = phase;
+    strlcpy(views[radio].status, text, sizeof(views[radio].status));
+    ++views[radio].revision;
+}
+
+static void set_state(radio_t radio, net_phase_t phase, const char *text)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    set_locked(radio, phase, text);
+    xSemaphoreGive(lock);
+}
+
+void net_snapshot(radio_t radio, net_view_t *out)
+{
+    if (!lock) {
+        memset(out, 0, sizeof(*out));
+        strlcpy(out->status, "Starting...", sizeof(out->status));
+        return;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    *out = views[radio];
+    xSemaphoreGive(lock);
+}
+
+static void wifi_scan_done(const wifi_event_sta_scan_done_t *done)
+{
+    uint16_t count = NET_LIMIT;
+    wifi_ap_record_t *records = calloc(count, sizeof(*records));
+    if (done->status || !records || esp_wifi_scan_get_ap_records(&count, records) != ESP_OK) {
+        free(records);
+        esp_wifi_clear_ap_list();
+        set_state(RADIO_WIFI, NET_IDLE, "Scan failed. Tap Scan to retry.");
+        return;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *view = &views[RADIO_WIFI];
+    view->count = 0;
+    for (int i = 0; i < count; ++i) {
+        if (!records[i].ssid[0]) continue;
+        net_peer_t *p = &view->peers[view->count++];
+        strlcpy(p->name, (const char *)records[i].ssid, sizeof(p->name));
+        memcpy(p->addr, records[i].bssid, 6);
+        p->type = records[i].authmode;
+        p->rssi = records[i].rssi;
+    }
+    set_locked(RADIO_WIFI, NET_IDLE, view->count ? "Select a network" : "No networks found");
+    ESP_LOGI(TAG, "Wi-Fi scan: %d visible networks", view->count);
+    xSemaphoreGive(lock);
+    free(records);
+}
+
+static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    static bool clock_started;
+    char msg[96];
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP && !clock_started) {
+        esp_sntp_config_t ntp = ESP_NETIF_SNTP_DEFAULT_CONFIG_MULTIPLE(
+            2, ESP_SNTP_SERVER_LIST("ntp.aliyun.com", "pool.ntp.org"));
+        clock_started = esp_netif_sntp_init(&ntp) == ESP_OK;
+    }
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        wifi_scan_done(data);
+        return;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_phase_t phase = views[RADIO_WIFI].phase;
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP && (phase == NET_JOIN || phase == NET_UP)) {
+        ip_event_got_ip_t *ip = data;
+        snprintf(msg, sizeof(msg), "%s  " IPSTR, target[RADIO_WIFI], IP2STR(&ip->ip_info.ip));
+        set_locked(RADIO_WIFI, NET_UP, msg);
+        ESP_LOGI(TAG, "Wi-Fi acquired an IP address");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED && phase == NET_JOIN) {
+        set_locked(RADIO_WIFI, NET_JOIN, "Connected to AP, waiting for IP...");
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED && phase != NET_SCAN) {
+        wifi_event_sta_disconnected_t *lost = data;
+        snprintf(msg, sizeof(msg), "Link failed (reason %u). Check signal / password.", lost->reason);
+        set_locked(RADIO_WIFI, NET_IDLE, phase == NET_LEAVE ? "Disconnected" : msg);
+    }
+    xSemaphoreGive(lock);
+}
+
+static esp_err_t wifi_start(void)
+{
+    ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "Network stack");
+    ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "Event loop");
+    ESP_RETURN_ON_FALSE(esp_netif_create_default_wifi_sta(), ESP_ERR_NO_MEM, TAG, "Station");
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_RETURN_ON_ERROR(esp_wifi_init(&cfg), TAG, "Wi-Fi init");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_storage(WIFI_STORAGE_RAM), TAG, "Wi-Fi config");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, wifi_event, NULL), TAG, "Wi-Fi events");
+    ESP_RETURN_ON_ERROR(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, wifi_event, NULL), TAG, "IP events");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_STA), TAG, "Station mode");
+    return esp_wifi_start();
+}
+
+static bool tdq5_beacon(const uint8_t *data, size_t length, unsigned prefix)
+{
+    // MiBeacon starts with the service/company ID, frame control, PID, and counter.
+    return data && length >= 7 && (data[0] | (data[1] << 8)) == prefix &&
+           (data[3] >> 4) != 0 && (data[4] | (data[5] << 8)) == TDQ5_PID;
+}
+
+static void seen_ble(const struct ble_gap_disc_desc *disc)
+{
+    bool connectable = disc->event_type == BLE_HCI_ADV_RPT_EVTYPE_ADV_IND ||
+                       disc->event_type == BLE_HCI_ADV_RPT_EVTYPE_DIR_IND;
+    struct ble_hs_adv_fields fields = {0};
+    int rc = ble_hs_adv_parse_fields(&fields, disc->data, disc->length_data);
+    bool own_plug = is_own_plug(disc->addr.type, disc->addr.val);
+    bool tdq5 = own_plug || (rc == 0 &&
+        (tdq5_beacon(fields.svc_data_uuid16, fields.svc_data_uuid16_len, MI_SERVICE) ||
+         tdq5_beacon(fields.mfg_data, fields.mfg_data_len, 0x038f)));
+    if (!connectable && !tdq5 && disc->event_type != BLE_HCI_ADV_RPT_EVTYPE_SCAN_RSP) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *v = &views[RADIO_BLE];
+    if (v->phase == NET_SCAN) {
+        int i = 0;
+        for (; i < v->count; ++i) {
+            if (v->peers[i].type == disc->addr.type && !memcmp(v->peers[i].addr, disc->addr.val, 6)) break;
+        }
+        if (i == v->count && (connectable || tdq5)) {
+            if (i == NET_LIMIT && tdq5) {
+                // Keep an identified plug visible even in a crowded scan.
+                while (i > 0 && v->peers[i - 1].tdq5) --i;
+                i = i ? i - 1 : NET_LIMIT;
+            }
+            if (i == NET_LIMIT) { xSemaphoreGive(lock); return; }
+            if (i == v->count) ++v->count;
+            net_peer_t *p = &v->peers[i];
+            memset(p, 0, sizeof(*p));
+            p->type = disc->addr.type;
+            memcpy(p->addr, disc->addr.val, 6);
+        }
+        if (i < v->count) {
+            net_peer_t *p = &v->peers[i];
+            p->rssi = disc->rssi;
+            p->connectable |= connectable;
+            p->tdq5 |= tdq5;
+            if (p->tdq5) {
+                strlcpy(p->name, own_plug ? "My USB switch (TDQ5)" : "Baijiang USB TDQ5", sizeof(p->name));
+            } else if (!rc && fields.name_len && fields.name) {
+                size_t n = fields.name_len < sizeof(p->name) ? fields.name_len : sizeof(p->name) - 1;
+                memcpy(p->name, fields.name, n);
+                p->name[n] = 0;
+            }
+        }
+    }
+    xSemaphoreGive(lock);
+}
+
+static int plug_characteristic(uint16_t handle, const struct ble_gatt_error *error,
+                               const struct ble_gatt_chr *chr, void *arg)
+{
+    unsigned start_id = 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (conn_handle == handle && inspecting_services && views[RADIO_BLE].phase == NET_UP) {
+        if (!error->status && chr) {
+            char uuid[BLE_UUID_STR_LEN];
+            ++mi_characteristics;
+            if (selected_own) {
+                if (previous_channel >= 0) plug_channels[previous_channel].end = chr->def_handle - 1;
+                previous_channel = tdq5_channel_index(ble_uuid_u16(&chr->uuid.u));
+                if (previous_channel >= 0) {
+                    plug_channels[previous_channel] = (tdq5_channel_t){
+                        .value = chr->val_handle, .end = mi_end, .properties = chr->properties
+                    };
+                }
+            }
+            ESP_LOGI(TAG, "TDQ5 FE95 characteristic %s properties=0x%02x",
+                     ble_uuid_to_str(&chr->uuid.u, uuid), chr->properties);
+        } else if (error->status) {
+            inspecting_services = false;
+            char msg[96];
+            if (error->status == BLE_HS_EDONE) {
+                if (selected_own) {
+                    views[RADIO_BLE].plug_session = true;
+                    start_id = link_id;
+                }
+                snprintf(msg, sizeof(msg), "FE95: %u characteristics.%s", mi_characteristics,
+                         start_id ? " Preparing notifications..." : "");
+            } else {
+                snprintf(msg, sizeof(msg), "FE95 discovery incomplete (%d), %u seen.", error->status, mi_characteristics);
+            }
+            ESP_LOGI(TAG, "%s", msg);
+            set_locked(RADIO_BLE, NET_UP, msg);
+        }
+    }
+    xSemaphoreGive(lock);
+    if (start_id) tdq5_begin(start_id, handle, plug_channels);
+    return 0;
+}
+
+static int plug_service(uint16_t handle, const struct ble_gatt_error *error,
+                        const struct ble_gatt_svc *service, void *arg)
+{
+    uint16_t start = 0, end = 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (conn_handle == handle && views[RADIO_BLE].phase == NET_UP && inspecting_services) {
+        if (!error->status && service) {
+            uint16_t uuid = ble_uuid_u16(&service->uuid.u);
+            if (selected_tdq5) {
+                char id[BLE_UUID_STR_LEN];
+                ESP_LOGI(TAG, "TDQ5 public service %s", ble_uuid_to_str(&service->uuid.u, id));
+            }
+            has_mi_service |= uuid == MI_SERVICE;
+            if (selected_tdq5 && uuid == MI_SERVICE) {
+                mi_start = service->start_handle;
+                mi_end = service->end_handle;
+            }
+            has_proxy |= uuid == MESH_PROXY;
+            has_provisioning |= uuid == MESH_PROV;
+        } else if (error->status == BLE_HS_EDONE) {
+            ESP_LOGI(TAG, "Selected BLE peer: Mi=%d proxy=%d provisioning=%d", has_mi_service, has_proxy, has_provisioning);
+            start = mi_start;
+            end = mi_end;
+            const char *info = start ? "Reading FE95 characteristics..." :
+                               has_mi_service ? "Mi service present" :
+                               has_proxy ? "Mesh proxy present; authorized network needed" :
+                               has_provisioning ? "Mesh provisioning service present" : "No known control service found";
+            set_locked(RADIO_BLE, NET_UP, info);
+        } else {
+            set_locked(RADIO_BLE, NET_UP, "Connected; service discovery failed");
+        }
+    }
+    if (error->status && conn_handle == handle && !start) inspecting_services = false;
+    xSemaphoreGive(lock);
+    if (start) {
+        int rc = ble_gattc_disc_all_chrs(handle, start, end, plug_characteristic, NULL);
+        if (rc) {
+            struct ble_gatt_error failure = {.status = rc};
+            plug_characteristic(handle, &failure, NULL, NULL);
+        }
+    }
+    return 0;
+}
+
+void net_inspect_ble_services(void)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    uint16_t handle = conn_handle;
+    if (views[RADIO_BLE].phase != NET_UP || handle == BLE_HS_CONN_HANDLE_NONE || inspecting_services ||
+        views[RADIO_BLE].plug_session) {
+        xSemaphoreGive(lock);
+        return;
+    }
+    inspecting_services = true;
+    has_mi_service = has_proxy = has_provisioning = false;
+    mi_start = mi_end = 0;
+    mi_characteristics = 0;
+    previous_channel = -1;
+    memset(plug_channels, 0, sizeof(plug_channels));
+    set_locked(RADIO_BLE, NET_UP, "Reading public BLE services...");
+    xSemaphoreGive(lock);
+    int rc = ble_gattc_disc_all_svcs(handle, plug_service, NULL);
+    if (rc) {
+        struct ble_gatt_error error = {.status = rc};
+        plug_service(handle, &error, NULL, NULL);
+    }
+}
+
+static int gap_event(struct ble_gap_event *event, void *arg)
+{
+    if (event->type == BLE_GAP_EVENT_NOTIFY_RX) {
+        tdq5_notify(event);
+        return 0;
+    }
+    if (event->type == BLE_GAP_EVENT_DISC) {
+        seen_ble(&event->disc);
+        return 0;
+    }
+    uint16_t cancel = BLE_HS_CONN_HANDLE_NONE;
+    bool inspect = false;
+    char msg[96];
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *v = &views[RADIO_BLE];
+    switch (event->type) {
+    case BLE_GAP_EVENT_DISC_COMPLETE:
+        if (v->phase == NET_SCAN) {
+            set_locked(RADIO_BLE, NET_IDLE, v->count ? "Select a BLE device" : "No connectable devices found");
+            int plugs = 0;
+            for (int i = 0; i < v->count; ++i) {
+                plugs += v->peers[i].tdq5;
+                if (i && is_own_plug(v->peers[i].type, v->peers[i].addr)) {
+                    net_peer_t first = v->peers[0];
+                    v->peers[0] = v->peers[i];
+                    v->peers[i] = first;
+                }
+            }
+            ESP_LOGI(TAG, "BLE scan: %d devices, %d TDQ5 matches", v->count, plugs);
+        }
+        break;
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            conn_handle = event->connect.conn_handle;
+            if (++link_id == 0) ++link_id;
+            connected_at = xTaskGetTickCount();
+            ESP_LOGI(TAG, "BLE link established: %s", target[RADIO_BLE]);
+            if (v->phase == NET_LEAVE) cancel = conn_handle;
+            else {
+                snprintf(msg, sizeof(msg), "Connected: %s", target[RADIO_BLE]);
+                set_locked(RADIO_BLE, NET_UP, msg);
+                inspect = selected_tdq5;
+            }
+        } else {
+            snprintf(msg, sizeof(msg), "Connection ended (code %d)", event->connect.status);
+            ESP_LOGW(TAG, "%s", msg);
+            set_locked(RADIO_BLE, NET_IDLE, msg);
+        }
+        break;
+    case BLE_GAP_EVENT_DISCONNECT: {
+        int reason = event->disconnect.reason;
+        unsigned long ms = pdTICKS_TO_MS(xTaskGetTickCount() - connected_at);
+        const char *source = reason == BLE_HS_HCI_ERR(0x13) ? "Peer ended link" :
+                             reason == BLE_HS_HCI_ERR(0x08) ? "Link timed out" : "Link ended";
+        bool hci = reason >= BLE_HS_ERR_HCI_BASE && reason < BLE_HS_ERR_HCI_BASE + 256;
+        snprintf(msg, sizeof(msg), "%s after %lu.%lu s (%s 0x%02x)", source, ms / 1000, (ms / 100) % 10,
+                 hci ? "HCI" : "NimBLE", hci ? reason - BLE_HS_ERR_HCI_BASE : reason);
+        ESP_LOGI(TAG, "%s; local request=%d", msg, v->phase == NET_LEAVE);
+        conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        tdq5_end();
+        v->plug_session = v->plug_controls = false;
+        inspecting_services = false;
+        set_locked(RADIO_BLE, NET_IDLE, v->phase == NET_LEAVE ? "Disconnected" : msg);
+        break;
+    }
+    default: break;
+    }
+    xSemaphoreGive(lock);
+    if (inspect) net_inspect_ble_services();
+    if (cancel != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(cancel, BLE_ERR_REM_USER_CONN_TERM);
+    return 0;
+}
+
+static void ble_sync(void)
+{
+    int rc = ble_hs_util_ensure_addr(0);
+    if (!rc) rc = ble_hs_id_infer_auto(0, &own_addr_type);
+    set_state(RADIO_BLE, rc ? NET_OFF : NET_IDLE, rc ? "BLE address unavailable" : "Ready to scan");
+    if (!rc) net_scan(RADIO_BLE);
+}
+
+static void ble_reset(int reason)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    tdq5_end();
+    views[RADIO_BLE].plug_session = views[RADIO_BLE].plug_controls = false;
+    inspecting_services = false;
+    set_locked(RADIO_BLE, NET_OFF, "BLE restarting...");
+    xSemaphoreGive(lock);
+}
+
+static void ble_host(void *arg)
+{
+    nimble_port_run();
+    nimble_port_freertos_deinit();
+}
+
+void connections_start(void)
+{
+    lock = xSemaphoreCreateMutex();
+    if (!lock) return;
+    if (nvs_flash_init() != ESP_OK) {
+        set_state(RADIO_WIFI, NET_OFF, "NVS unavailable");
+        set_state(RADIO_BLE, NET_OFF, "NVS unavailable");
+        return;
+    }
+    esp_err_t err = wifi_start();
+    set_state(RADIO_WIFI, err ? NET_OFF : NET_IDLE, err ? esp_err_to_name(err) : "Ready to scan");
+    if (!err) net_scan(RADIO_WIFI);
+    set_state(RADIO_BLE, NET_OFF, "Starting BLE...");
+    if (nimble_port_init() != ESP_OK) {
+        set_state(RADIO_BLE, NET_OFF, "BLE init failed");
+        return;
+    }
+    ble_hs_cfg.reset_cb = ble_reset;
+    if (!tdq5_init()) ESP_LOGE(TAG, "TDQ5 controller initialization failed");
+    ble_hs_cfg.sync_cb = ble_sync;
+    nimble_port_freertos_init(ble_host);
+}
+
+void net_scan(radio_t radio)
+{
+    if (!lock) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (views[radio].phase != NET_IDLE) { xSemaphoreGive(lock); return; }
+    views[radio].count = 0;
+    set_locked(radio, NET_SCAN, "Scanning...");
+    xSemaphoreGive(lock);
+    int rc;
+    if (radio == RADIO_WIFI) rc = esp_wifi_scan_start(NULL, false);
+    else {
+        struct ble_gap_disc_params scan = {.passive = 0, .filter_duplicates = 1};
+        rc = ble_gap_disc(own_addr_type, 5000, &scan, gap_event, NULL);
+    }
+    if (rc) set_state(radio, NET_IDLE, "Could not scan. Try again.");
+}
+
+bool wifi_personal(const net_peer_t *p)
+{
+    return p->type == WIFI_AUTH_WPA_PSK || p->type == WIFI_AUTH_WPA2_PSK ||
+           p->type == WIFI_AUTH_WPA_WPA2_PSK || p->type == WIFI_AUTH_WPA3_PSK ||
+           p->type == WIFI_AUTH_WPA2_WPA3_PSK;
+}
+
+void net_connect(radio_t radio, const net_peer_t *p, const char *password)
+{
+    if (radio == RADIO_BLE && !p->connectable) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    if (views[radio].phase != NET_IDLE) { xSemaphoreGive(lock); return; }
+    if (radio == RADIO_BLE) {
+        selected_tdq5 = p->tdq5;
+        selected_own = is_own_plug(p->type, p->addr);
+    }
+    strlcpy(target[radio], p->name[0] ? p->name : "BLE device", sizeof(target[radio]));
+    set_locked(radio, NET_JOIN, "Connecting...");
+    xSemaphoreGive(lock);
+    int rc;
+    if (radio == RADIO_WIFI) {
+        wifi_config_t cfg = {0};
+        memcpy(cfg.sta.ssid, p->name, strnlen(p->name, sizeof(cfg.sta.ssid)));
+        memcpy(cfg.sta.bssid, p->addr, 6);
+        cfg.sta.bssid_set = true;
+        cfg.sta.threshold.authmode = p->type;
+        cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
+        cfg.sta.pmf_cfg.capable = true;
+        memcpy(cfg.sta.password, password, strnlen(password, sizeof(cfg.sta.password)));
+        rc = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        if (!rc) rc = esp_wifi_connect();
+    } else {
+        ble_addr_t addr = {.type = p->type};
+        memcpy(addr.val, p->addr, 6);
+        rc = ble_gap_connect(own_addr_type, &addr, 15000, NULL, gap_event, NULL);
+    }
+    if (rc) {
+        char msg[72];
+        snprintf(msg, sizeof(msg), "Could not connect (code %d)", rc);
+        set_state(radio, NET_IDLE, msg);
+    }
+}
+
+void net_disconnect(radio_t radio)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_phase_t prev = views[radio].phase;
+    if (prev != NET_UP && prev != NET_JOIN) { xSemaphoreGive(lock); return; }
+    uint16_t handle = conn_handle;
+    set_locked(radio, NET_LEAVE, "Disconnecting...");
+    xSemaphoreGive(lock);
+    int rc;
+    if (radio == RADIO_WIFI) rc = esp_wifi_disconnect();
+    else if (handle == BLE_HS_CONN_HANDLE_NONE) rc = ble_gap_conn_cancel();
+    else rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
+    if (rc) {
+        xSemaphoreTake(lock, portMAX_DELAY);
+        if (views[radio].phase == NET_LEAVE) set_locked(radio, prev, "Disconnect failed. Retry.");
+        xSemaphoreGive(lock);
+    }
+}
+
+void net_tdq5_report(unsigned id, const char *status, bool controls_enabled)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *v = &views[RADIO_BLE];
+    if (id == link_id && v->plug_session && v->phase == NET_UP) {
+        v->plug_controls = controls_enabled;
+        set_locked(RADIO_BLE, NET_UP, status);
+        ESP_LOGI(TAG, "TDQ5: %s", status);
+    }
+    xSemaphoreGive(lock);
+}
+
+void net_plug_control(int action)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *v = &views[RADIO_BLE];
+    if (v->phase == NET_UP && v->plug_controls &&
+        (action == TDQ5_READ || action == TDQ5_OFF || action == TDQ5_ON) && tdq5_request(link_id, action)) {
+        v->plug_controls = false;
+        set_locked(RADIO_BLE, NET_UP, action == TDQ5_READ ? "Reading USB power..." : "Switching USB power...");
+    }
+    xSemaphoreGive(lock);
+}

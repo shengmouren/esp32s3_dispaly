@@ -1,0 +1,9 @@
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/api_key.txt
+/main/tdq5/local_address.h
+TDQ5.KEY
+/.vscode/settings.json
+__pycache__/

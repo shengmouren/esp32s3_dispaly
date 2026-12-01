@@ -1,0 +1,34 @@
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+typedef enum { RADIO_WIFI, RADIO_BLE } radio_t;
+typedef enum { NET_OFF, NET_IDLE, NET_SCAN, NET_JOIN, NET_UP, NET_LEAVE } net_phase_t;
+enum { NET_LIMIT = 24 };
+
+typedef struct {
+    char name[33];
+    uint8_t addr[6];       // Display order for Wi-Fi, native little endian for NimBLE.
+    uint8_t type;          // Wi-Fi authentication mode or BLE address type.
+    int8_t rssi;
+    bool tdq5;             // Matches the configured plug or its advertised product ID.
+    bool connectable;
+} net_peer_t;
+
+typedef struct {
+    net_phase_t phase;
+    unsigned revision;
+    bool plug_session, plug_controls;
+    char status[96];
+    int count;
+    net_peer_t peers[NET_LIMIT];
+} net_view_t;
+
+void connections_start(void);
+void net_snapshot(radio_t radio, net_view_t *out);
+void net_scan(radio_t radio);
+void net_connect(radio_t radio, const net_peer_t *peer, const char *password);
+void net_disconnect(radio_t radio);
+void net_inspect_ble_services(void);
+void net_plug_control(int action);
+bool wifi_personal(const net_peer_t *peer);
