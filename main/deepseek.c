@@ -22,8 +22,8 @@ static esp_err_t save_type(esp_http_client_event_t *event)
     return ESP_OK;
 }
 
-static uint8_t *post(deepseek_t *ds, const char *path, const char *type,
-                     const part_t *parts, size_t n, bool audio, size_t *received)
+static bool post(deepseek_t *ds, const char *path, const char *type,
+                     const part_t *parts, size_t n, uint8_t **json, FILE *audio, size_t *received)
 {
     char url[96], auth[VOICE_KEY_SIZE + 8], mime[64] = {0};
     snprintf(url, sizeof(url), "https://api.deepseek.com%s", path);
@@ -39,7 +39,8 @@ static uint8_t *post(deepseek_t *ds, const char *path, const char *type,
     bool success = false;
     *received = 0;
     strlcpy(ds->error, "网络连接失败，请检查 Wi-Fi 和网络时间", sizeof(ds->error));
-    if (!client) return NULL;
+    if (json) *json = NULL;
+    if (!client) return false;
     snprintf(auth, sizeof(auth), "Bearer %s", ds->key);
     esp_err_t err = esp_http_client_set_header(client, "Authorization", auth);
     explicit_bzero(auth, sizeof(auth));
@@ -80,14 +81,14 @@ static uint8_t *post(deepseek_t *ds, const char *path, const char *type,
         goto out;
     }
     if (announced > 0) cap = announced;
-    body = heap_caps_malloc(cap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    body = heap_caps_malloc(audio ? 4096 : cap + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!body) {
         strlcpy(ds->error, "音频内存不足", sizeof(ds->error));
         goto out;
     }
     for (;;) {
         size_t room = cap + 1 - used;
-        int got = esp_http_client_read(client, (char *)body + used, room > 4096 ? 4096 : room);
+        int got = esp_http_client_read(client, (char *)body + (audio ? 0 : used), room > 4096 ? 4096 : room);
         if (got < 0) goto out;
         if (!got) break;
         used += got;
@@ -95,18 +96,38 @@ static uint8_t *post(deepseek_t *ds, const char *path, const char *type,
             strlcpy(ds->error, "回复过长，请尝试更短的问题", sizeof(ds->error));
             goto out;
         }
+        if (audio && fwrite(body, 1, got, audio) != (size_t)got) {
+            strlcpy(ds->error, "语音缓存写入失败，请检查 TF 卡空间", sizeof(ds->error));
+            goto out;
+        }
     }
     if (!used || !esp_http_client_is_complete_data_received(client)) goto out;
-    body[used] = 0;
+    if (json) body[used] = 0;
     *received = used;
     success = true;
 out:
     esp_http_client_cleanup(client);
-    if (!success) { free(body); body = NULL; }
-    return body;
+    if (success && json) *json = body;
+    else free(body);
+    return success;
 }
 
-static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, bool allow_song)
+static int parse_music_command(const char *name, const cJSON *args, unsigned available)
+{
+    if (!name || strcmp(name, "control_music") || !cJSON_IsObject(args)) return MUSIC_NO_COMMAND;
+    const cJSON *choice = args->child;
+    if (!choice) return (available & (1U << MUSIC_DEFAULT)) ? MUSIC_DEFAULT : MUSIC_NO_COMMAND;
+    if (choice->next || strcmp(choice->string, "selection") || !cJSON_IsString(choice)) return MUSIC_NO_COMMAND;
+    const char *id = choice->valuestring;
+    if (!strcmp(id, "next")) return MUSIC_NEXT;
+    if (!strcmp(id, "previous")) return MUSIC_PREVIOUS;
+    if (!strcmp(id, "stop")) return MUSIC_STOP;
+    for (int i = 0; i < MUSIC_COUNT; ++i)
+        if ((available & (1U << i)) && !strcmp(id, music_tracks[i].id)) return i;
+    return MUSIC_NO_COMMAND;
+}
+
+static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, unsigned available)
 {
     if (!body) return NULL;
     cJSON *root = cJSON_Parse((const char *)body);
@@ -118,18 +139,17 @@ static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, bool allow_s
         obj = cJSON_GetObjectItemCaseSensitive(choice, "message");
         cJSON *calls = cJSON_GetObjectItemCaseSensitive(obj, "tool_calls");
         has_call = cJSON_GetArraySize(calls) > 0;
-        if (has_call && allow_song && cJSON_GetArraySize(calls) == 1) {
+        if (has_call && available && cJSON_GetArraySize(calls) == 1) {
             cJSON *fn = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(calls, 0), "function");
             const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "name"));
             const char *args = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "arguments"));
             cJSON *parsed = args ? cJSON_ParseWithOpts(args, NULL, true) : NULL;
-            ds->play_song = name && !strcmp(name, "play_akatsuki_no_kuruma") &&
-                            cJSON_IsObject(parsed) && !parsed->child;
+            ds->music_command = parse_music_command(name, parsed, available);
             cJSON_Delete(parsed);
         }
     }
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, chat ? "content" : "text"));
-    char *copy = has_call ? (ds->play_song ? strdup("播放本地歌曲《晓之车》") : NULL) :
+    char *copy = has_call ? (ds->music_command != MUSIC_NO_COMMAND ? strdup("已收到音乐指令") : NULL) :
                  value && *value ? strdup(value) : NULL;
     if (!copy) strlcpy(ds->error, chat ? "没有收到文字回答" : "没有识别到说话，请再试一次", sizeof(ds->error));
     cJSON_Delete(root);
@@ -147,7 +167,9 @@ char *deepseek_transcribe(deepseek_t *ds, const int16_t *samples, size_t count)
     storage_wav_header(wav, count);
     part_t parts[] = {{prefix, strlen(prefix)}, {wav, sizeof(wav)}, {samples, count * 2}, {suffix, strlen(suffix)}};
     size_t size;
-    return extract_text(ds, post(ds, "/v1/tools/asr", type, parts, 4, false, &size), false, false);
+    uint8_t *body = NULL;
+    post(ds, "/v1/tools/asr", type, parts, 4, &body, NULL, &size);
+    return extract_text(ds, body, false, 0);
 }
 
 static bool add_message(cJSON *array, const char *role, const char *text)
@@ -157,67 +179,66 @@ static bool add_message(cJSON *array, const char *role, const char *text)
     return cJSON_AddStringToObject(message, "role", role) && cJSON_AddStringToObject(message, "content", text);
 }
 
-static uint8_t *post_json(deepseek_t *ds, const char *path, cJSON *json, bool audio, size_t *size)
+static bool post_json(deepseek_t *ds, const char *path, cJSON *json, uint8_t **body, FILE *audio, size_t *size)
 {
     char *encoded = cJSON_PrintUnformatted(json);
-    if (!encoded) return NULL;
+    if (!encoded) return false;
     part_t part = {encoded, strlen(encoded)};
-    uint8_t *body = post(ds, path, "application/json", &part, 1, audio, size);
+    bool ok = post(ds, path, "application/json", &part, 1, body, audio, size);
     cJSON_free(encoded);
-    return body;
+    return ok;
 }
 
-char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, const char *last_a, bool song_available)
+char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, const char *last_a, unsigned available, int current_track)
 {
-    ds->play_song = false;
+    ds->music_command = MUSIC_NO_COMMAND;
     cJSON *request = cJSON_CreateObject();
     cJSON *messages = cJSON_AddArrayToObject(request, "messages");
     cJSON *thinking = cJSON_AddObjectToObject(request, "thinking");
     uint8_t *body = NULL;
     size_t size;
     strlcpy(ds->error, "对话内存不足", sizeof(ds->error));
-    cJSON *tools = song_available ? cJSON_Parse(
-        "[{\"type\":\"function\",\"function\":{\"name\":\"play_akatsuki_no_kuruma\","
-        "\"description\":\"播放 TF 卡里 FictionJunction YUUKA 的高达 SEED 插曲《暁の車》（晓之车、晓之车轮、Akatsuki no Kuruma）。仅在用户请求播放这首歌或播放本地音乐时调用。介绍歌曲或询问如何播放时用文字回答。\","
-        "\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}}]") : NULL;
-    bool tools_ready = !song_available || (tools && cJSON_AddItemToObject(request, "tools", tools));
+    char catalog[1024];
+    size_t used = snprintf(catalog, sizeof(catalog),
+        "播放音乐或放首歌而未指定曲名，一律选 akatsuki。上一首、下一首及停播分别选 previous、next、stop。参考曲目是《%s》。"
+        "用户要求播放或切歌时才调用 control_music。询问歌曲信息时用文字回答。当前卡上曲目：", music_tracks[current_track].title);
+    for (int i = 0; i < MUSIC_COUNT && used < sizeof(catalog); ++i)
+        if (available & (1U << i)) used += snprintf(catalog + used, sizeof(catalog) - used,
+            "%s=%s（%s）；", music_tracks[i].id, music_tracks[i].title, music_tracks[i].aliases);
+    cJSON *tools = available ? cJSON_Parse(
+        "[{\"type\":\"function\",\"function\":{\"name\":\"control_music\","
+        "\"description\":\"根据系统曲库选择歌曲或控制播放。\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"selection\":{\"type\":\"string\","
+        "\"description\":\"曲库 ID 或 next、previous、stop。缺省 akatsuki。\"}},\"additionalProperties\":false}}}]") : NULL;
+    bool tools_ready = !available || (tools && cJSON_AddItemToObject(request, "tools", tools));
     if (!tools_ready) cJSON_Delete(tools);
     if (messages && thinking && tools_ready && cJSON_AddStringToObject(request, "model", "deepseek-flash") &&
         cJSON_AddNumberToObject(request, "max_tokens", 160) &&
         cJSON_AddStringToObject(thinking, "type", "disabled") &&
         add_message(messages, "system", "你是语音助手。用简短自然的中文口语回答，通常一到三句话，适合直接朗读。") &&
-        add_message(messages, "system", song_available ? "用户要求点播本地歌曲时调用播放工具。其他歌曲请说明曲库中仅有《晓之车》。" :
-                    "当前本地曲库不可用，用户要求点歌时请提示检查存储卡。") &&
+        add_message(messages, "system", available ? catalog : "当前本地曲库不可用，请检查存储卡。") &&
         (!last_q || !last_a || (add_message(messages, "user", last_q) && add_message(messages, "assistant", last_a))) &&
         add_message(messages, "user", question)) {
-        body = post_json(ds, "/chat/completions", request, false, &size);
+        post_json(ds, "/chat/completions", request, &body, NULL, &size);
     }
     cJSON_Delete(request);
-    return extract_text(ds, body, true, song_available);
+    return extract_text(ds, body, true, available);
 }
 
-int16_t *deepseek_speak(deepseek_t *ds, const char *answer, size_t *count)
+bool deepseek_speak(deepseek_t *ds, const char *answer, FILE *dest)
 {
-    *count = 0;
     size_t bytes = 0;
     cJSON *request = cJSON_CreateObject();
-    int16_t *pcm = NULL;
     strlcpy(ds->error, "语音合成内存不足", sizeof(ds->error));
-    if (request && cJSON_AddStringToObject(request, "text", answer) && cJSON_AddStringToObject(request, "format", "pcm")) {
-        pcm = (int16_t *)post_json(ds, "/v1/tools/tts", request, true, &bytes);
-    }
+    bool ok = request && cJSON_AddStringToObject(request, "text", answer) &&
+              cJSON_AddStringToObject(request, "format", "pcm") &&
+              post_json(ds, "/v1/tools/tts", request, NULL, dest, &bytes);
     cJSON_Delete(request);
-    if (!pcm) return NULL;
-    if (bytes < 6 || bytes % 2) {
-        free(pcm);
-        strlcpy(ds->error, "语音数据不完整", sizeof(ds->error));
-        return NULL;
+    if (!ok) return false;
+    if (bytes < 6 || bytes % 2 || fflush(dest) || fseek(dest, 0, SEEK_SET)) {
+        strlcpy(ds->error, "语音缓存不完整，请检查 TF 卡", sizeof(ds->error));
+        return false;
     }
-    // Integrate each 1.5-sample window when converting mono S16LE from 24 to 16 kHz.
-    for (size_t i = 0; i + 2 < bytes / 2; i += 3) {
-        int a = pcm[i], b = pcm[i+1], c = pcm[i+2];
-        pcm[(*count)++] = (2*a + b) / 3;
-        pcm[(*count)++] = (b + 2*c) / 3;
-    }
-    return pcm;
+    ESP_LOGI("deepseek", "Cached %u bytes of synthesized audio on TF", (unsigned)bytes);
+    return true;
 }

@@ -23,7 +23,7 @@ enum { BLOCK_SAMPLES = 320, DMA_BUFFERS = 6, DMA_FRAMES = 240 };
 static SemaphoreHandle_t codec_config;
 static unsigned speaker_volume;
 static const float mic_gain_db = 36.0f;
-#define SONG_PATH "/sdcard/MUSIC/AKATSUKI.FLAC"
+
 
 static esp_err_t apply_volume(unsigned value)
 {
@@ -243,30 +243,44 @@ esp_err_t voice_play(const int16_t *samples, size_t count)
     return err == ESP_OK ? mute_err : err;
 }
 
-bool voice_song_available(void)
+esp_err_t voice_play_reply(FILE *pcm24)
 {
-    drflac *song = drflac_open_file(SONG_PATH, NULL);
-    if (!song) return false;
-    int16_t frame[2];
-    bool ok = (song->channels == 1 || song->channels == 2) && song->sampleRate == 44100 &&
-              drflac_read_pcm_frames_s16(song, 1, frame) == 1;
-    drflac_close(song);
-    return ok;
+    // Each triple of 24 kHz samples yields two 16 kHz samples. Keep the
+    // blocks divisible by three so the conversion stays continuous at boundaries.
+    int16_t pcm[960];
+    esp_err_t err = gpio_set_level(amp_enable_n, 0);
+    while (err == ESP_OK) {
+        size_t n = fread(pcm, sizeof(*pcm), 960, pcm24);
+        size_t out = 0;
+        for (size_t i = 0; i + 2 < n; i += 3) {
+            int a = pcm[i], b = pcm[i+1], c = pcm[i+2];
+            pcm[out++] = (2*a+b)/3;
+            pcm[out++] = (b+2*c)/3;
+        }
+        if (out) err = esp_codec_dev_write(codec, pcm, out * sizeof(*pcm));
+        if (n < 960) { if (ferror(pcm24)) err = ESP_FAIL; break; }
+    }
+    if (err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(110));
+    esp_err_t mute = gpio_set_level(amp_enable_n, 1);
+    return err == ESP_OK ? mute : err;
 }
 
-esp_err_t voice_play_song(const atomic_bool *stop)
+esp_err_t voice_play_song(int track, const atomic_bool *stop, uint64_t *position)
 {
-    drflac *song = drflac_open_file(SONG_PATH, NULL);
+    if (track < 0 || track >= MUSIC_COUNT) return ESP_ERR_INVALID_ARG;
+    drflac *song = drflac_open_file(music_tracks[track].path, NULL);
     if (!song) return ESP_ERR_NOT_FOUND;
     enum { FRAMES = 1024 };
     esp_err_t err = ESP_ERR_NOT_SUPPORTED;
     int16_t *pcm = NULL;
     if ((song->channels != 1 && song->channels != 2) || song->sampleRate != 44100) goto out;
+    uint64_t played = *position;
+    if (played && !drflac_seek_to_pcm_frame(song, played)) { err = ESP_FAIL; goto out; }
     pcm = malloc(FRAMES * song->channels * sizeof(*pcm));
     if (!pcm) { err = ESP_ERR_NO_MEM; goto out; }
     err = change_rate(song->sampleRate);
     if (err == ESP_OK) err = gpio_set_level(amp_enable_n, 0);
-    uint64_t played = 0;
+
     while (err == ESP_OK && !atomic_load(stop)) {
         size_t n = drflac_read_pcm_frames_s16(song, FRAMES, pcm);
         if (!n) {
@@ -279,6 +293,7 @@ esp_err_t voice_play_song(const atomic_bool *stop)
         err = esp_codec_dev_write(codec, pcm, n * sizeof(*pcm));
         if (err == ESP_OK) played += n;
     }
+    *position = played;
     if (!atomic_load(stop) && err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(110));
     esp_err_t mute = gpio_set_level(amp_enable_n, 1);
     esp_err_t restore = change_rate(VOICE_SAMPLE_RATE);

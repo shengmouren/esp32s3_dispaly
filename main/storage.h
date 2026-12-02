@@ -2,6 +2,10 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+
+enum { STORAGE_REPLY_PATH = 32 };
+FILE *storage_create_reply(char path[STORAGE_REPLY_PATH]);
 
 bool storage_mount(char *message, size_t size);
 bool storage_capacity(uint64_t *total, uint64_t *available);

@@ -311,7 +311,7 @@ void app_main(void)
     esp_err_t audio_err = commands && clip ? voice_io_init(bus) : ESP_ERR_NO_MEM;
     char card_message[64];
     bool card_ready = storage_mount(card_message, sizeof(card_message));
-    if (card_ready) ESP_LOGI(TAG, "Local FLAC decode: %s", voice_song_available() ? "ready" : "unavailable");
+    if (card_ready) ESP_LOGI(TAG, "Local music files: %d/%d", __builtin_popcount(music_available()), MUSIC_COUNT);
     if (card_ready) voice_key_setup_start();
     connections_start();
     vTaskDelayUntil(&splash_start, pdMS_TO_TICKS(1000));

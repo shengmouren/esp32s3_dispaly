@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "esp_random.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -59,6 +60,20 @@ bool storage_mount(char *message, size_t size)
     storage_capacity_label(message, size);
     ESP_LOGI("storage", "%s", message);
     return true;
+}
+
+FILE *storage_create_reply(char path[STORAGE_REPLY_PATH])
+{
+    if (!card) return NULL;
+    int fd;
+    do {
+        snprintf(path, STORAGE_REPLY_PATH, "/sdcard/TTS%08lx.TMP", (unsigned long)esp_random());
+        fd = open(path, O_RDWR | O_CREAT | O_EXCL, 0600);
+    } while (fd < 0 && errno == EEXIST);
+    if (fd < 0) return NULL;
+    FILE *f = fdopen(fd, "w+b");
+    if (!f) { close(fd); unlink(path); }
+    return f;
 }
 
 static void put32(uint8_t *dst, uint32_t value)

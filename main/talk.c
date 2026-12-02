@@ -9,6 +9,8 @@
 #include <strings.h>
 #include <time.h>
 #include "deepseek.h"
+#include "storage.h"
+#include <unistd.h>
 #include "network_ui.h"
 #include "voice_io.h"
 #include "esp_heap_caps.h"
@@ -23,7 +25,12 @@ enum { RECORD_LIMIT = 15 * VOICE_SAMPLE_RATE };
 typedef enum { IDLE, RECORDING, BUSY, PLAYING } state_t;
 // Widgets and state are accessed under the LVGL lock. The audio task owns the buffers.
 static lv_obj_t *page, *back, *wifi, *talk, *status, *conversation, *dialog_text;
-static lv_obj_t *music;
+static lv_obj_t *music, *prev, *next, *voice_command;
+static int current_track = MUSIC_DEFAULT, desired_track;
+static unsigned available_tracks;
+typedef enum { CONTINUE_MUSIC, STOP_MUSIC, ASK_MUSIC } music_exit_t;
+static music_exit_t music_exit;
+static atomic_bool interrupt_song;
 static state_t state;
 static atomic_bool stop, cancel;
 static char *previous_question, *previous_answer;
@@ -61,7 +68,14 @@ static void set_state(state_t s, const char *text)
     lv_obj_set_state(talk, LV_STATE_DISABLED, s == BUSY);
     lv_obj_set_state(back, LV_STATE_DISABLED, s == BUSY || s == PLAYING);
     lv_obj_set_state(wifi, LV_STATE_DISABLED, s != IDLE);
+    bool playing = s == PLAYING;
+    lv_obj_set_hidden(music, playing);
     lv_obj_set_state(music, LV_STATE_DISABLED, s != IDLE);
+    lv_obj_set_hidden(prev, !playing);
+    lv_obj_set_hidden(next, !playing);
+    lv_obj_set_hidden(voice_command, !playing);
+    lv_obj_set_width(talk, playing ? 106 : 302);
+    lv_obj_set_x(talk, playing ? 362 : 12);
 }
 
 bool talk_busy(void)
@@ -69,15 +83,63 @@ bool talk_busy(void)
     return page && state != IDLE;
 }
 
-static const char *play_music(void)
+// Only the audio worker decodes. UI callbacks update the request under the LVGL lock.
+static void music_control(lv_event_t *event)
 {
+    if (state != PLAYING) return;
+    lv_obj_t *button = lv_event_get_target_obj(event);
+    if (button == voice_command) {
+        music_exit = ASK_MUSIC;
+        set_state(BUSY, "正在暂停音乐，准备收音");
+    } else {
+        desired_track = music_step(desired_track, button == prev ? -1 : 1, available_tracks);
+    }
+    atomic_store(&interrupt_song, true);
+}
+
+static bool play_music(int first, uint64_t *position, char *result, size_t size)
+{
+    unsigned available = music_available();
+    if (first < 0 || first >= MUSIC_COUNT || !(available & (1U << first))) {
+        snprintf(result, size, "卡上找不到选定歌曲，请检查 MUSIC 目录");
+        return false;
+    }
     lvgl_port_lock(0);
-    atomic_store(&cancel, false);
-    set_state(PLAYING, "正在播放《晓之车》");
+    desired_track = first;
+    music_exit = CONTINUE_MUSIC;
+    for (;;) {
+        current_track = desired_track;
+        available_tracks = available;
+        atomic_store(&interrupt_song, false);
+        char label[96];
+        snprintf(label, sizeof(label), "正在播放《%s》  %d/%d", music_tracks[current_track].title,
+                 current_track + 1, MUSIC_COUNT);
+        set_state(PLAYING, label);
+        lvgl_port_unlock();
+        ESP_LOGI("music", "Playing %s from frame %llu", music_tracks[current_track].id,
+                 (unsigned long long)*position);
+        esp_err_t err = voice_play_song(current_track, &interrupt_song, position);
+        available = music_available();
+        lvgl_port_lock(0);
+        if (err != ESP_OK) {
+            snprintf(result, size, "《%s》播放失败，请检查 TF 卡", music_tracks[current_track].title);
+            break;
+        }
+        if (music_exit != CONTINUE_MUSIC) {
+            if (desired_track != current_track) { current_track = desired_track; *position = 0; }
+            snprintf(result, size, "已停止播放");
+            break;
+        }
+        if (!atomic_load(&interrupt_song)) desired_track = music_step(current_track, 1, available);
+        if (desired_track < 0 || !(available & (1U << desired_track))) {
+            snprintf(result, size, "卡上没有可播放的歌曲");
+            break;
+        }
+        *position = 0;
+    }
+    bool listen = music_exit == ASK_MUSIC;
     lvgl_port_unlock();
-    esp_err_t err = voice_play_song(&cancel);
-    if (err != ESP_OK) return "歌曲播放失败，请检查卡上的 FLAC 文件";
-    return atomic_load(&cancel) ? "已停止播放《晓之车》" : "歌曲播放完毕";
+    return listen;
 }
 
 static void progress(const char *message, const char *question, const char *answer)
@@ -91,13 +153,15 @@ static void progress(const char *message, const char *question, const char *answ
     lvgl_port_unlock();
 }
 
-static void ask(void *arg)
+static int ask_once(char *message, size_t size)
 {
-    deepseek_t ds = {0};
+    deepseek_t ds = {.music_command = MUSIC_NO_COMMAND};
     char *question = NULL, *answer = NULL;
     const char *result = ds.error;
     size_t n = 0;
-    int16_t *record = NULL, *reply = NULL;
+    int16_t *record = NULL;
+    FILE *reply = NULL;
+    char reply_path[STORAGE_REPLY_PATH];
     record = heap_caps_malloc(RECORD_LIMIT * sizeof(*record), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!record) { result = "录音内存不足"; goto finish; }
     if (voice_record_question(record, RECORD_LIMIT, &stop, &n) != ESP_OK) { result = "录音失败"; goto finish; }
@@ -121,36 +185,81 @@ static void ask(void *arg)
     free(record); record = NULL;
     if (!question) goto finish;
     progress("DeepSeek 正在回答", question, NULL);
-    answer = deepseek_answer(&ds, question, previous_question, previous_answer, voice_song_available());
+    answer = deepseek_answer(&ds, question, previous_question, previous_answer, music_available(), current_track);
     if (!answer) goto finish;
-    progress(ds.play_song ? "正在打开歌曲" : "正在合成语音", question, answer);
+    progress(ds.music_command != MUSIC_NO_COMMAND ? "正在处理音乐指令" : "正在合成语音", question, answer);
     free(previous_question); previous_question = question; question = NULL;
     free(previous_answer); previous_answer = answer; answer = NULL;
-    if (ds.play_song) {
-        result = play_music();
-        free(previous_answer); previous_answer = strdup(result);
-        goto finish;
-    }
-    reply = deepseek_speak(&ds, previous_answer, &n);
-    if (!reply) goto finish;
+    if (ds.music_command != MUSIC_NO_COMMAND) { result = "已收到音乐指令"; goto finish; }
+    reply = storage_create_reply(reply_path);
+    if (!reply) { result = "无法写入语音缓存，请检查 TF 卡"; goto finish; }
+    if (!deepseek_speak(&ds, previous_answer, reply)) goto finish;
     progress("正在播放回答", NULL, NULL);
-    if (voice_play(reply, n) != ESP_OK) { result = "喇叭播放失败"; goto finish; }
+    if (voice_play_reply(reply) != ESP_OK) { result = "喇叭播放失败"; goto finish; }
     result = "播放完成，可以继续提问";
 finish:
-    free(record); free(reply); free(question); free(answer);
+    if (reply) { fclose(reply); unlink(reply_path); }
+    free(record); free(question); free(answer);
     explicit_bzero(ds.key, sizeof(ds.key));
+    strlcpy(message, result, size);
+    return ds.music_command;
+}
+
+static void begin_recording(void)
+{
+    atomic_store(&stop, false);
+    atomic_store(&cancel, false);
+    set_state(RECORDING, "正在听，停顿 3 秒自动发送");
+}
+
+static void audio_worker(void *arg)
+{
+    int track = (int)(intptr_t)arg;
+    uint64_t position = 0;
+    char result[128] = "";
+    for (;;) {
+        if (track >= 0) {
+            if (!play_music(track, &position, result, sizeof(result))) break;
+            lvgl_port_lock(0);
+            begin_recording();
+            lvgl_port_unlock();
+        }
+        int command = ask_once(result, sizeof(result));
+        if (command == MUSIC_STOP) { strlcpy(result, "已停止播放", sizeof(result)); break; }
+        if (command == MUSIC_NO_COMMAND) {
+            if (track < 0) break;
+            track = current_track; // No new selection: resume the interrupted song.
+        } else {
+            position = 0;
+            track = command >= 0 ? command :
+                    music_step(current_track, command == MUSIC_NEXT ? 1 : -1, music_available());
+            if (track < 0) { strlcpy(result, "卡上没有可播放的歌曲", sizeof(result)); break; }
+        }
+    }
     ESP_LOGI("talk", "%s", result);
     lvgl_port_lock(0);
     set_state(IDLE, result);
     wake_word_pause(false);
     lvgl_port_unlock();
-    vTaskDelete(NULL);
+    vTaskDeleteWithCaps(NULL);
+}
+
+static void start_worker(int track)
+{
+    wake_word_pause(true);
+    if (track < 0) begin_recording();
+    else set_state(BUSY, "正在打开歌曲");
+    if (xTaskCreateWithCaps(audio_worker, "voice_chat", 12288, (void *)(intptr_t)track, 4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        set_state(IDLE, "内存不足，请重试");
+        wake_word_pause(false);
+    }
 }
 
 static void tap(lv_event_t *e)
 {
     if (state == PLAYING) {
-        atomic_store(&cancel, true);
+        music_exit = STOP_MUSIC;
+        atomic_store(&interrupt_song, true);
         set_state(BUSY, "正在停止播放");
         return;
     }
@@ -160,14 +269,7 @@ static void tap(lv_event_t *e)
         return;
     }
     if (state != IDLE) return;
-    wake_word_pause(true);
-    atomic_store(&stop, false);
-    atomic_store(&cancel, false);
-    set_state(RECORDING, "正在听，停顿 3 秒自动发送");
-    if (xTaskCreate(ask, "voice_chat", 12288, NULL, 4, NULL) != pdPASS) {
-        set_state(IDLE, "内存不足，请重试");
-        wake_word_pause(false);
-    }
+    start_worker(MUSIC_NO_COMMAND);
 }
 
 void talk_wake(void)
@@ -181,25 +283,9 @@ void talk_wake(void)
     } else wake_word_pause(false);
 }
 
-static void local_music_task(void *arg)
-{
-    const char *result = play_music();
-    lvgl_port_lock(0);
-    set_state(IDLE, result);
-    wake_word_pause(false);
-    lvgl_port_unlock();
-    vTaskDelete(NULL);
-}
-
 static void local_music(lv_event_t *e)
 {
-    if (state != IDLE) return;
-    wake_word_pause(true);
-    set_state(BUSY, "正在打开歌曲");
-    if (xTaskCreate(local_music_task, "local_song", 12288, NULL, 4, NULL) != pdPASS) {
-        set_state(IDLE, "内存不足，请重试");
-        wake_word_pause(false);
-    }
+    if (state == IDLE) start_worker(MUSIC_DEFAULT);
 }
 
 static void go_back(lv_event_t *e)
@@ -265,5 +351,8 @@ void talk_open(lv_event_t *event)
     lv_obj_set_width(status, 452);
     talk = button("开始说话", 12, 262, 302, tap);
     music = button("本地播放", 324, 262, 144, local_music);
+    prev = button("上一首", 12, 262, 96, music_control);
+    next = button("下一首", 116, 262, 96, music_control);
+    voice_command = button("语音点歌", 220, 262, 134, music_control);
     set_state(IDLE, "准备就绪");
 }

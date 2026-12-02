@@ -62,7 +62,8 @@ TF 卡支持 FAT32 和 exFAT。固件按原有文件系统挂载，卡上的文�
 | `/api_key.txt` | 自行写入的 DeepSeek 密钥，单行纯文本 |
 | `/IDLE.MJP` | 仓库 `assets/` 中的全屏待机短片 |
 | `/IDLE.GIF` | 可选的兼容待机动图 |
-| `/MUSIC/AKATSUKI.FLAC` | 用户自行放入的本地歌曲 |
+| `/MUSIC/` | 六首本地歌曲，文件名见下表 |
+| `/TTSxxxxxxxx.TMP` | 助手语音回复的临时缓存，播放或出错后清除。意外断电留下的文件可从 TF 卡管理删除 |
 | `/REC00001.WAV` 等 | 在首页点「存到卡」生成的录音 |
 
 **TF 卡管理** 显示可用与总容量。点文件夹进入，点 **返回** 回到上级，在根目录返回首页。每页最多 8 项，列表可以滑动，底部可以翻页、刷新。支持 UTF-8 中文长文件名。
@@ -120,7 +121,18 @@ Wi-Fi 与 Bluetooth LE 页面各有一个 **已保存** 按钮。板子在 Wi-Fi
 
 将[旗帜短片](assets/IDLE.MJP)复制到 TF 卡根目录，文件名为 `IDLE.MJP`。播放器按 25 帧/秒循环播放 3 秒的无声 MJPEG，横屏显示 480×320。素材已按面板方向预旋转，每帧为 320×480 的基线 JPEG（YUV 4:2:0）；启动时索引各帧，再用两个 RGB565 缓冲区交替解码和送屏。卡上只有旧版 [GIF](assets/IDLE.GIF) 时仍可播放。空闲 60 秒自动进入待机，也可点首页左侧的 **播放待机旗帜** 立即进入，轻点屏幕返回原页面。录音、对话处理和歌曲播放期间保持当前页面。
 
-TF 卡上的 `MUSIC/AKATSUKI.FLAC` 对应 FictionJunction YUUKA 的《暁の車》（晓之车）。连上 Wi-Fi 后，在 DeepSeek 对话页说“播放晓之车”，说完等待 3 秒。板子向模型声明本地播放工具，收到点歌指令后直接解码卡上的 44.1 kHz FLAC，通过板载喇叭播放。**停止播放** 可随时中止。**本地播放** 可离线试听同一首歌。FLAC 解码使用 [dr_flac](https://github.com/mackron/dr_libs/blob/09e1d68709127b32e74c0029e04198df6ee0b4b2/dr_flac.h)。
+在 DeepSeek 对话页说 **“播放音乐”**，或离线点 **本地播放**，都会从《晓之车》开始。也可以说 **“播放 Reason”** 或 **“播放 See-Saw 的歌”** 指定起点。之后按下表顺序循环，第六首结束后回到第一首。
+
+| 顺序 | 歌曲 | TF 卡上的文件 |
+| --- | --- | --- |
+| 1 | FictionJunction YUUKA《暁の車》（晓之车） | `/MUSIC/AKATSUKI.FLAC` |
+| 2 | FictionJunction YUUKA《焔の扉》（焰之扉） | `/MUSIC/HONOO.FLAC` |
+| 3 | 桑島法子《深海の孤独》（深海的孤独） | `/MUSIC/SHINKAI.FLAC` |
+| 4 | 玉置成実《Reason》 | `/MUSIC/REASON.FLAC` |
+| 5 | 玉置成実《Believe》 | `/MUSIC/BELIEVE.FLAC` |
+| 6 | See-Saw《あんなに一緒だったのに》（屏幕名「曾经那么亲密」） | `/MUSIC/ANNANI.FLAC` |
+
+播放中可点 **上一首、下一首、停止播放**，或点 **语音点歌** 暂停音乐，等屏幕显示「正在听」再说“下一首”“播放焰之扉”或“停止播放”。语音指令需要 Wi-Fi；取消收音或没有收到切歌指令时，会从暂停处续播。音量按钮始终可用。媒体由使用者放入卡中，仓库提供固件源码。FLAC 解码使用 [dr_flac](https://github.com/mackron/dr_libs/blob/09e1d68709127b32e74c0029e04198df6ee0b4b2/dr_flac.h)。
 
 ## 官方资料
 
