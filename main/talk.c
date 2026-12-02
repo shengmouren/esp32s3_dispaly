@@ -187,6 +187,13 @@ static int ask_once(char *message, size_t size)
     progress("DeepSeek 正在回答", question, NULL);
     answer = deepseek_answer(&ds, question, previous_question, previous_answer, music_available(), current_track);
     if (!answer) goto finish;
+    if (ds.weather_requested) {
+        progress("正在查询天气", question, NULL);
+        free(answer);
+        answer = malloc(WEATHER_REPORT_BYTES);
+        if (!answer) { result = "天气回答内存不足"; goto finish; }
+        weather_query(ds.weather_city, answer);
+    }
     progress(ds.music_command != MUSIC_NO_COMMAND ? "正在处理音乐指令" : "正在合成语音", question, answer);
     free(previous_question); previous_question = question; question = NULL;
     free(previous_answer); previous_answer = answer; answer = NULL;

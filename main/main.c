@@ -7,6 +7,7 @@
 #include "device_settings.h"
 #include "file_manager.h"
 #include "wake_word.h"
+#include "weather.h"
 #include "idle_movie.h"
 #include "ui_style.h"
 #include "network_ui.h"
@@ -248,16 +249,17 @@ static void make_home(lv_obj_t *logo)
     flag_tile = lv_button_create(screen);
     ui_button_style(flag_tile, false);
     lv_obj_set_pos(flag_tile, 12, 52);
-    lv_obj_set_size(flag_tile, 165, 188);
+    lv_obj_set_size(flag_tile, 165, 136);
     lv_obj_set_style_pad_all(flag_tile, 0, 0);
     lv_obj_set_parent(logo, flag_tile);
     lv_obj_set_clickable(logo, false);
-    lv_obj_set_size(logo, 149, 136);
+    lv_obj_set_size(logo, 135, 88);
     lv_image_set_inner_align(logo, LV_IMAGE_ALIGN_CONTAIN);
     lv_obj_align(logo, LV_ALIGN_TOP_MID, 0, 8);
     lv_obj_t *flag_caption = lv_label_create(flag_tile);
     lv_label_set_text(flag_caption, "播放待机旗帜");
     lv_obj_align(flag_caption, LV_ALIGN_BOTTOM_MID, 0, -12);
+    ui_button_at(screen, "天气", 12, 196, 165, 44, false, weather_open, NULL);
 
     chat_button = make_button(screen, "DeepSeek  语音对话", 189, 52, 279, 58, talk_open, LV_EVENT_CLICKED, 0);
     button_icon(chat_button, LV_SYMBOL_RIGHT, LV_ALIGN_RIGHT_MID, -13);
@@ -317,6 +319,7 @@ void app_main(void)
     vTaskDelayUntil(&splash_start, pdMS_TO_TICKS(1000));
     lvgl_port_lock(0);
     make_home(logo);
+    weather_start();
     flag_available = card_ready;
     if (card_ready) {
         lv_obj_add_event_cb(flag_tile, show_flag, LV_EVENT_CLICKED, NULL);

@@ -139,17 +139,25 @@ static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, unsigned ava
         obj = cJSON_GetObjectItemCaseSensitive(choice, "message");
         cJSON *calls = cJSON_GetObjectItemCaseSensitive(obj, "tool_calls");
         has_call = cJSON_GetArraySize(calls) > 0;
-        if (has_call && available && cJSON_GetArraySize(calls) == 1) {
+        if (has_call && cJSON_GetArraySize(calls) == 1) {
             cJSON *fn = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(calls, 0), "function");
             const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "name"));
             const char *args = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "arguments"));
             cJSON *parsed = args ? cJSON_ParseWithOpts(args, NULL, true) : NULL;
-            ds->music_command = parse_music_command(name, parsed, available);
+            if (name && !strcmp(name, "get_current_weather") && cJSON_IsObject(parsed)) {
+                cJSON *item = parsed->child;
+                if (!item || (!item->next && !strcmp(item->string, "city") && cJSON_IsString(item) &&
+                              strlen(item->valuestring) < sizeof(ds->weather_city))) {
+                    ds->weather_requested = true;
+                    strlcpy(ds->weather_city, item ? item->valuestring : "", sizeof(ds->weather_city));
+                }
+            } else if (available) ds->music_command = parse_music_command(name, parsed, available);
             cJSON_Delete(parsed);
         }
     }
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, chat ? "content" : "text"));
-    char *copy = has_call ? (ds->music_command != MUSIC_NO_COMMAND ? strdup("已收到音乐指令") : NULL) :
+    char *copy = has_call ? (ds->weather_requested ? strdup("正在查询天气") :
+                             ds->music_command != MUSIC_NO_COMMAND ? strdup("已收到音乐指令") : NULL) :
                  value && *value ? strdup(value) : NULL;
     if (!copy) strlcpy(ds->error, chat ? "没有收到文字回答" : "没有识别到说话，请再试一次", sizeof(ds->error));
     cJSON_Delete(root);
@@ -192,6 +200,8 @@ static bool post_json(deepseek_t *ds, const char *path, cJSON *json, uint8_t **b
 char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, const char *last_a, unsigned available, int current_track)
 {
     ds->music_command = MUSIC_NO_COMMAND;
+    ds->weather_requested = false;
+    ds->weather_city[0] = 0;
     cJSON *request = cJSON_CreateObject();
     cJSON *messages = cJSON_AddArrayToObject(request, "messages");
     cJSON *thinking = cJSON_AddObjectToObject(request, "thinking");
@@ -205,13 +215,22 @@ char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, 
     for (int i = 0; i < MUSIC_COUNT && used < sizeof(catalog); ++i)
         if (available & (1U << i)) used += snprintf(catalog + used, sizeof(catalog) - used,
             "%s=%s（%s）；", music_tracks[i].id, music_tracks[i].title, music_tracks[i].aliases);
-    cJSON *tools = available ? cJSON_Parse(
-        "[{\"type\":\"function\",\"function\":{\"name\":\"control_music\","
+    cJSON *tools = cJSON_AddArrayToObject(request, "tools");
+    cJSON *music = available ? cJSON_Parse(
+        "{\"type\":\"function\",\"function\":{\"name\":\"control_music\","
         "\"description\":\"根据系统曲库选择歌曲或控制播放。\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"selection\":{\"type\":\"string\","
-        "\"description\":\"曲库 ID 或 next、previous、stop。缺省 akatsuki。\"}},\"additionalProperties\":false}}}]") : NULL;
-    bool tools_ready = !available || (tools && cJSON_AddItemToObject(request, "tools", tools));
-    if (!tools_ready) cJSON_Delete(tools);
+        "\"description\":\"曲库 ID 或 next、previous、stop。缺省 akatsuki。\"}},\"additionalProperties\":false}}}") : NULL;
+    cJSON *weather = cJSON_Parse("{\"type\":\"function\",\"function\":{\"name\":\"get_current_weather\","
+        "\"description\":\"查询当前天气。用户询问现在的气温或天气时必须调用。省略地点时沿用上次城市。\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\","
+        "\"description\":\"用户所说的城市名称，不加省份。未指定时传空字符串。\"}},\"additionalProperties\":false}}}");
+    bool tools_ready = tools && weather && cJSON_AddItemToArray(tools, weather);
+    if (!tools_ready) cJSON_Delete(weather);
+    if (available && !(tools && music && cJSON_AddItemToArray(tools, music))) {
+        cJSON_Delete(music);
+        tools_ready = false;
+    }
     if (messages && thinking && tools_ready && cJSON_AddStringToObject(request, "model", "deepseek-flash") &&
         cJSON_AddNumberToObject(request, "max_tokens", 160) &&
         cJSON_AddStringToObject(thinking, "type", "disabled") &&

@@ -1,6 +1,7 @@
 #pragma once
 #include "voice_key.h"
 #include "music.h"
+#include "weather.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -9,6 +10,8 @@ typedef struct {
     char key[VOICE_KEY_SIZE];
     char error[128];
     int music_command;
+    bool weather_requested;
+    char weather_city[WEATHER_CITY_BYTES];
 } deepseek_t;
 
 // Returned text belongs to the caller. TTS writes PCM to the supplied stream.
