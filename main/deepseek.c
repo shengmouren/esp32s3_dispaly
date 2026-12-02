@@ -106,18 +106,31 @@ out:
     return body;
 }
 
-static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat)
+static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, bool allow_song)
 {
     if (!body) return NULL;
     cJSON *root = cJSON_Parse((const char *)body);
     free(body);
     cJSON *obj = root;
+    bool has_call = false;
     if (chat) {
         cJSON *choice = cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(root, "choices"), 0);
         obj = cJSON_GetObjectItemCaseSensitive(choice, "message");
+        cJSON *calls = cJSON_GetObjectItemCaseSensitive(obj, "tool_calls");
+        has_call = cJSON_GetArraySize(calls) > 0;
+        if (has_call && allow_song && cJSON_GetArraySize(calls) == 1) {
+            cJSON *fn = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(calls, 0), "function");
+            const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "name"));
+            const char *args = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(fn, "arguments"));
+            cJSON *parsed = args ? cJSON_ParseWithOpts(args, NULL, true) : NULL;
+            ds->play_song = name && !strcmp(name, "play_akatsuki_no_kuruma") &&
+                            cJSON_IsObject(parsed) && !parsed->child;
+            cJSON_Delete(parsed);
+        }
     }
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, chat ? "content" : "text"));
-    char *copy = value && *value ? strdup(value) : NULL;
+    char *copy = has_call ? (ds->play_song ? strdup("播放本地歌曲《晓之车》") : NULL) :
+                 value && *value ? strdup(value) : NULL;
     if (!copy) strlcpy(ds->error, chat ? "没有收到文字回答" : "没有识别到说话，请再试一次", sizeof(ds->error));
     cJSON_Delete(root);
     return copy;
@@ -134,7 +147,7 @@ char *deepseek_transcribe(deepseek_t *ds, const int16_t *samples, size_t count)
     storage_wav_header(wav, count);
     part_t parts[] = {{prefix, strlen(prefix)}, {wav, sizeof(wav)}, {samples, count * 2}, {suffix, strlen(suffix)}};
     size_t size;
-    return extract_text(ds, post(ds, "/v1/tools/asr", type, parts, 4, false, &size), false);
+    return extract_text(ds, post(ds, "/v1/tools/asr", type, parts, 4, false, &size), false, false);
 }
 
 static bool add_message(cJSON *array, const char *role, const char *text)
@@ -154,24 +167,33 @@ static uint8_t *post_json(deepseek_t *ds, const char *path, cJSON *json, bool au
     return body;
 }
 
-char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, const char *last_a)
+char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, const char *last_a, bool song_available)
 {
+    ds->play_song = false;
     cJSON *request = cJSON_CreateObject();
     cJSON *messages = cJSON_AddArrayToObject(request, "messages");
     cJSON *thinking = cJSON_AddObjectToObject(request, "thinking");
     uint8_t *body = NULL;
     size_t size;
     strlcpy(ds->error, "对话内存不足", sizeof(ds->error));
-    if (messages && thinking && cJSON_AddStringToObject(request, "model", "deepseek-flash") &&
+    cJSON *tools = song_available ? cJSON_Parse(
+        "[{\"type\":\"function\",\"function\":{\"name\":\"play_akatsuki_no_kuruma\","
+        "\"description\":\"播放 TF 卡里 FictionJunction YUUKA 的高达 SEED 插曲《暁の車》（晓之车、晓之车轮、Akatsuki no Kuruma）。仅在用户请求播放这首歌或播放本地音乐时调用。介绍歌曲或询问如何播放时用文字回答。\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}}}]") : NULL;
+    bool tools_ready = !song_available || (tools && cJSON_AddItemToObject(request, "tools", tools));
+    if (!tools_ready) cJSON_Delete(tools);
+    if (messages && thinking && tools_ready && cJSON_AddStringToObject(request, "model", "deepseek-flash") &&
         cJSON_AddNumberToObject(request, "max_tokens", 160) &&
         cJSON_AddStringToObject(thinking, "type", "disabled") &&
         add_message(messages, "system", "你是语音助手。用简短自然的中文口语回答，通常一到三句话，适合直接朗读。") &&
+        add_message(messages, "system", song_available ? "用户要求点播本地歌曲时调用播放工具。其他歌曲请说明曲库中仅有《晓之车》。" :
+                    "当前本地曲库不可用，用户要求点歌时请提示检查存储卡。") &&
         (!last_q || !last_a || (add_message(messages, "user", last_q) && add_message(messages, "assistant", last_a))) &&
         add_message(messages, "user", question)) {
         body = post_json(ds, "/chat/completions", request, false, &size);
     }
     cJSON_Delete(request);
-    return extract_text(ds, body, true);
+    return extract_text(ds, body, true, song_available);
 }
 
 int16_t *deepseek_speak(deepseek_t *ds, const char *answer, size_t *count)

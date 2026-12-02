@@ -1,7 +1,12 @@
 #include "voice_io.h"
+#include "device_settings.h"
+#include "esp_vad.h"
+#include "freertos/semphr.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include "third_party/dr_flac.h"
 #include "driver/gpio.h"
 #include "driver/i2s_std.h"
 #include "esp_check.h"
@@ -15,8 +20,46 @@ static const char *TAG = "voice";
 static esp_codec_dev_handle_t codec;
 static const gpio_num_t amp_enable_n = GPIO_NUM_1;
 enum { BLOCK_SAMPLES = 320, DMA_BUFFERS = 6, DMA_FRAMES = 240 };
-enum { SPEAKER_VOLUME = 79 };
+static SemaphoreHandle_t codec_config;
+static unsigned speaker_volume;
 static const float mic_gain_db = 36.0f;
+#define SONG_PATH "/sdcard/MUSIC/AKATSUKI.FLAC"
+
+static esp_err_t apply_volume(unsigned value)
+{
+    esp_err_t err = esp_codec_dev_set_out_vol(codec, value);
+    if (err == ESP_OK) err = esp_codec_dev_set_out_mute(codec, value == 0);
+    return err;
+}
+
+esp_err_t voice_set_volume(unsigned percent)
+{
+    if (percent > 100) return ESP_ERR_INVALID_ARG;
+    if (!codec_config || !codec) return ESP_ERR_INVALID_STATE;
+    xSemaphoreTake(codec_config, portMAX_DELAY);
+    esp_err_t err = apply_volume(percent);
+    if (err == ESP_OK) speaker_volume = percent;
+    else apply_volume(speaker_volume);
+    xSemaphoreGive(codec_config);
+    return err;
+}
+
+static esp_err_t open_codec(unsigned rate)
+{
+    esp_codec_dev_sample_info_t format = {.sample_rate = rate, .channel = 1, .bits_per_sample = 16};
+    ESP_RETURN_ON_ERROR(esp_codec_dev_open(codec, &format), TAG, "Open audio codec");
+    ESP_RETURN_ON_ERROR(esp_codec_dev_set_in_gain(codec, mic_gain_db), TAG, "Microphone gain");
+    return apply_volume(speaker_volume);
+}
+
+static esp_err_t change_rate(unsigned rate)
+{
+    xSemaphoreTake(codec_config, portMAX_DELAY);
+    esp_err_t err = esp_codec_dev_close(codec);
+    esp_err_t opened = open_codec(rate);
+    xSemaphoreGive(codec_config);
+    return err != ESP_OK ? err : opened;
+}
 
 // One-pole 80 Hz high-pass at 16 kHz. Seed the DC estimate from the last
 // discarded sample so a constant mic offset does not create a startup click.
@@ -72,6 +115,9 @@ static void condition_recording(int16_t *clip, size_t count, int16_t seed)
 
 esp_err_t voice_io_init(i2c_master_bus_handle_t bus)
 {
+    speaker_volume = device_volume();
+    codec_config = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(codec_config, ESP_ERR_NO_MEM, TAG, "Codec configuration lock");
     ESP_RETURN_ON_ERROR(gpio_set_level(amp_enable_n, 1), TAG, "Disable speaker");
     ESP_RETURN_ON_ERROR(gpio_set_direction(amp_enable_n, GPIO_MODE_OUTPUT), TAG, "Amplifier GPIO");
     ESP_RETURN_ON_ERROR(i2c_master_probe(bus, ES8311_CODEC_DEFAULT_ADDR >> 1, 100), TAG, "ES8311 probe");
@@ -110,14 +156,9 @@ esp_err_t voice_io_init(i2c_master_bus_handle_t bus)
     esp_codec_dev_cfg_t config = {.dev_type = ESP_CODEC_DEV_TYPE_IN_OUT, .codec_if = driver, .data_if = data};
     codec = esp_codec_dev_new(&config);
     ESP_RETURN_ON_FALSE(codec, ESP_ERR_NO_MEM, TAG, "ES8311 device");
-    esp_codec_dev_sample_info_t format = {
-        .sample_rate = VOICE_SAMPLE_RATE, .channel = 1, .bits_per_sample = 16,
-    };
-    ESP_RETURN_ON_ERROR(esp_codec_dev_open(codec, &format), TAG, "Start duplex codec");
-    ESP_RETURN_ON_ERROR(esp_codec_dev_set_in_gain(codec, mic_gain_db), TAG, "Microphone gain");
-    ESP_RETURN_ON_ERROR(esp_codec_dev_set_out_vol(codec, SPEAKER_VOLUME), TAG, "Speaker volume");
+    ESP_RETURN_ON_ERROR(open_codec(VOICE_SAMPLE_RATE), TAG, "Start duplex codec");
     ESP_LOGI(TAG, "ES8311 ready at 0x%02x, %d Hz mono; speaker %d/100, mic %.0f dB",
-             ES8311_CODEC_DEFAULT_ADDR >> 1, VOICE_SAMPLE_RATE, SPEAKER_VOLUME, (double)mic_gain_db);
+             ES8311_CODEC_DEFAULT_ADDR >> 1, VOICE_SAMPLE_RATE, (int)speaker_volume, (double)mic_gain_db);
     return ESP_OK;
 }
 
@@ -127,7 +168,15 @@ esp_err_t voice_record(int16_t *samples, size_t count)
     return voice_record_until(samples, count, NULL, &used);
 }
 
-esp_err_t voice_record_until(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used)
+esp_err_t voice_read_pcm(int16_t *samples, size_t count)
+{
+    xSemaphoreTake(codec_config, portMAX_DELAY);
+    esp_err_t res = esp_codec_dev_read(codec, samples, count * sizeof(*samples));
+    xSemaphoreGive(codec_config);
+    return res;
+}
+
+static esp_err_t capture(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used, vad_handle_t vad)
 {
     ESP_RETURN_ON_FALSE(samples && count && used, ESP_ERR_INVALID_ARG, TAG, "Empty capture buffer");
     *used = 0;
@@ -135,16 +184,42 @@ esp_err_t voice_record_until(int16_t *samples, size_t count, const atomic_bool *
     // so the clip contains only samples acquired after the button press.
     int16_t discard[DMA_FRAMES];
     for (int i = 0; i < DMA_BUFFERS + 1; ++i) {
-        ESP_RETURN_ON_ERROR(esp_codec_dev_read(codec, discard, sizeof(discard)), TAG, "Flush input");
+        ESP_RETURN_ON_ERROR(voice_read_pcm(discard, DMA_FRAMES), TAG, "Flush input");
     }
+    size_t last_voice = 0;
+    unsigned voiced = 0;
+    bool heard = false;
     while (*used < count && (!stop || !atomic_load(stop))) {
         size_t remaining = count - *used;
         size_t n = remaining < BLOCK_SAMPLES ? remaining : BLOCK_SAMPLES;
-        ESP_RETURN_ON_ERROR(esp_codec_dev_read(codec, samples + *used, n * sizeof(*samples)), TAG, "Read input");
+        ESP_RETURN_ON_ERROR(voice_read_pcm(samples + *used, n), TAG, "Read input");
         *used += n;
+        if (vad) {
+            bool speech = n == BLOCK_SAMPLES && vad_process(vad, samples + *used - n, VOICE_SAMPLE_RATE, 20) == VAD_SPEECH;
+            voiced = speech ? voiced + 1 : 0;
+            if (voiced >= 3) heard = true;
+            if (speech && heard) last_voice = *used;
+            if (*used - last_voice >= 3 * VOICE_SAMPLE_RATE) break;
+        }
     }
+    if (vad && !heard) { *used = 0; return ESP_OK; }
+    if (vad && *used > last_voice + VOICE_SAMPLE_RATE / 4) *used = last_voice + VOICE_SAMPLE_RATE / 4;
     condition_recording(samples, *used, discard[DMA_FRAMES - 1]);
     return ESP_OK;
+}
+
+esp_err_t voice_record_until(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used)
+{
+    return capture(samples, count, stop, used, NULL);
+}
+
+esp_err_t voice_record_question(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used)
+{
+    vad_handle_t vad = vad_create(VAD_MODE_2);
+    if (!vad) return ESP_ERR_NO_MEM;
+    esp_err_t err = capture(samples, count, stop, used, vad);
+    vad_destroy(vad);
+    return err;
 }
 
 esp_err_t voice_play(const int16_t *samples, size_t count)
@@ -166,4 +241,51 @@ esp_err_t voice_play(const int16_t *samples, size_t count)
     }
     esp_err_t mute_err = gpio_set_level(amp_enable_n, 1);
     return err == ESP_OK ? mute_err : err;
+}
+
+bool voice_song_available(void)
+{
+    drflac *song = drflac_open_file(SONG_PATH, NULL);
+    if (!song) return false;
+    int16_t frame[2];
+    bool ok = (song->channels == 1 || song->channels == 2) && song->sampleRate == 44100 &&
+              drflac_read_pcm_frames_s16(song, 1, frame) == 1;
+    drflac_close(song);
+    return ok;
+}
+
+esp_err_t voice_play_song(const atomic_bool *stop)
+{
+    drflac *song = drflac_open_file(SONG_PATH, NULL);
+    if (!song) return ESP_ERR_NOT_FOUND;
+    enum { FRAMES = 1024 };
+    esp_err_t err = ESP_ERR_NOT_SUPPORTED;
+    int16_t *pcm = NULL;
+    if ((song->channels != 1 && song->channels != 2) || song->sampleRate != 44100) goto out;
+    pcm = malloc(FRAMES * song->channels * sizeof(*pcm));
+    if (!pcm) { err = ESP_ERR_NO_MEM; goto out; }
+    err = change_rate(song->sampleRate);
+    if (err == ESP_OK) err = gpio_set_level(amp_enable_n, 0);
+    uint64_t played = 0;
+    while (err == ESP_OK && !atomic_load(stop)) {
+        size_t n = drflac_read_pcm_frames_s16(song, FRAMES, pcm);
+        if (!n) {
+            if (!played || (song->totalPCMFrameCount && played != song->totalPCMFrameCount)) err = ESP_FAIL;
+            break;
+        }
+        if (song->channels == 2) {
+            for (size_t i = 0; i < n; ++i) pcm[i] = ((int)pcm[2*i] + pcm[2*i + 1]) / 2;
+        }
+        err = esp_codec_dev_write(codec, pcm, n * sizeof(*pcm));
+        if (err == ESP_OK) played += n;
+    }
+    if (!atomic_load(stop) && err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(110));
+    esp_err_t mute = gpio_set_level(amp_enable_n, 1);
+    esp_err_t restore = change_rate(VOICE_SAMPLE_RATE);
+    if (err == ESP_OK) err = mute != ESP_OK ? mute : restore;
+    ESP_LOGI(TAG, "Local FLAC: %llu frames, voice format restore %d", (unsigned long long)played, (int)restore);
+out:
+    free(pcm);
+    drflac_close(song);
+    return err;
 }

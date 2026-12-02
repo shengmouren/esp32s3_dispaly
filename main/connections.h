@@ -4,7 +4,7 @@
 
 typedef enum { RADIO_WIFI, RADIO_BLE } radio_t;
 typedef enum { NET_OFF, NET_IDLE, NET_SCAN, NET_JOIN, NET_UP, NET_LEAVE } net_phase_t;
-enum { NET_LIMIT = 24 };
+enum { NET_LIMIT = 24, NET_HISTORY_LIMIT = 8 };
 
 typedef struct {
     char name[33];
@@ -32,3 +32,8 @@ void net_disconnect(radio_t radio);
 void net_inspect_ble_services(void);
 void net_plug_control(int action);
 bool wifi_personal(const net_peer_t *peer);
+void net_wifi_editing(bool editing);
+net_phase_t net_wifi_phase(void);
+int net_saved(radio_t radio, net_peer_t peers[NET_HISTORY_LIMIT]);
+bool net_known(radio_t radio, const net_peer_t *peer);
+bool net_forget(radio_t radio, const net_peer_t *peer);

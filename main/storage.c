@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <string.h>
 #include <unistd.h>
 #include "driver/sdmmc_host.h"
@@ -9,13 +10,39 @@
 #include "esp_log.h"
 #include "sdmmc_cmd.h"
 #include "voice_io.h"
+#include "diskio_sdmmc.h"
 
 static sdmmc_card_t *card;
 static unsigned next_file = 1;
+static char drive[8];
+static atomic_uint revision;
+unsigned storage_revision(void) { return atomic_load(&revision); }
+void storage_changed(void) { atomic_fetch_add(&revision, 1); }
+
+const char *storage_root(void) { return card ? drive : NULL; }
+
+bool storage_capacity(uint64_t *total, uint64_t *available)
+{
+    return card && esp_vfs_fat_info("/sdcard", total, available) == ESP_OK;
+}
+
+void storage_capacity_label(char *message, size_t size)
+{
+    uint64_t total, avail;
+    if (!storage_capacity(&total, &avail)) {
+        snprintf(message, size, "%s", card ? "TF 卡已就绪" : "TF 卡未就绪");
+        return;
+    }
+    unsigned long long tenths = (avail * 10) >> 30;
+    if (tenths >= 10) snprintf(message, size, "TF 卡可用 %llu.%llu GiB", tenths / 10, tenths % 10);
+    else snprintf(message, size, "TF 卡可用 %llu MiB", (unsigned long long)(avail >> 20));
+}
 
 bool storage_mount(char *message, size_t size)
 {
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
+    // Keep a DMA sector available even while speech recognition and LVGL are active.
+    host.flags |= SDMMC_HOST_FLAG_ALLOC_ALIGNED_BUF;
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
     slot.width = 4;
     slot.clk = 5; slot.cmd = 4;
@@ -24,16 +51,12 @@ bool storage_mount(char *message, size_t size)
     const esp_vfs_fat_sdmmc_mount_config_t mount = {.format_if_mount_failed = false, .max_files = 3};
     esp_err_t err = esp_vfs_fat_sdmmc_mount("/sdcard", &host, &slot, &mount, &card);
     if (err != ESP_OK) {
-        snprintf(message, size, "SD unavailable");
+        snprintf(message, size, "TF 卡未就绪");
         ESP_LOGW("storage", "Mount: %s", esp_err_to_name(err));
         return false;
     }
-    uint64_t total, avail;
-    if (esp_vfs_fat_info("/sdcard", &total, &avail) == ESP_OK) {
-        snprintf(message, size, "SD: %llu MiB free", (unsigned long long)(avail >> 20));
-    } else {
-        snprintf(message, size, "SD ready");
-    }
+    snprintf(drive, sizeof(drive), "%u:/", (unsigned)ff_diskio_get_pdrv_card(card));
+    storage_capacity_label(message, size);
     ESP_LOGI("storage", "%s", message);
     return true;
 }
@@ -65,7 +88,7 @@ bool storage_save(const int16_t *clip, size_t samples, char *message, size_t siz
         if (fd >= 0 || errno != EEXIST) break;
     }
     if (fd < 0) {
-        snprintf(message, size, "Save failed - check SD card");
+        snprintf(message, size, "保存失败，请检查 TF 卡");
         return false;
     }
     uint32_t bytes = samples * sizeof(*clip);
@@ -76,10 +99,11 @@ bool storage_save(const int16_t *clip, size_t samples, char *message, size_t siz
     if (close(fd) != 0) ok = false;
     if (!ok) {
         unlink(path);
-        snprintf(message, size, "Save failed - check free space");
+        snprintf(message, size, "保存失败，请检查剩余空间");
         return false;
     }
-    snprintf(message, size, "Saved %s", path + 8);
+    snprintf(message, size, "已保存 %s", path + 8);
+    storage_changed();
     ESP_LOGI("storage", "%s", message);
     return true;
 }

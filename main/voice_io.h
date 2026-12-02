@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include "esp_err.h"
 #include "driver/i2c_master.h"
 
@@ -11,6 +12,11 @@
 
 // Call once at boot. Serialize record and play on the audio worker.
 esp_err_t voice_io_init(i2c_master_bus_handle_t bus);
+esp_err_t voice_set_volume(unsigned percent);
 esp_err_t voice_record(int16_t *samples, size_t count);
 esp_err_t voice_record_until(int16_t *samples, size_t capacity, const atomic_bool *stop, size_t *used);
+esp_err_t voice_record_question(int16_t *samples, size_t capacity, const atomic_bool *stop, size_t *used);
+esp_err_t voice_read_pcm(int16_t *samples, size_t count);
 esp_err_t voice_play(const int16_t *samples, size_t count);
+bool voice_song_available(void);
+esp_err_t voice_play_song(const atomic_bool *stop);

@@ -1,4 +1,6 @@
 #include "board.h"
+#include "device_settings.h"
+#include "driver/ledc.h"
 
 #include "driver/gpio.h"
 #include "driver/spi_master.h"
@@ -15,6 +17,8 @@ enum { WIDTH = 320, HEIGHT = 480, DRAW_PIXELS = HEIGHT * 24, TOUCH_ADDR = 0x55,
        TOUCH_HEADER_BYTES = 4, TOUCH_SLOT_BYTES = 7, MAX_TOUCH_SLOTS = 10 };
 static const char *TAG = "es3c35p";
 static i2c_master_dev_handle_t touch;
+static esp_lcd_panel_io_handle_t io;
+static esp_lcd_panel_handle_t panel;
 static uint8_t touch_slots;
 static int touch_width, touch_height;
 
@@ -64,11 +68,23 @@ static void align_update_window(lv_area_t *area)
     area->y2 |= 3;
 }
 
+static uint32_t backlight_duty(unsigned percent)
+{
+    return (1023 * percent + 50) / 100;
+}
+
+esp_err_t board_set_brightness(unsigned percent)
+{
+    if (percent < BRIGHTNESS_MIN || percent > 100) return ESP_ERR_INVALID_ARG;
+    // All changes come from the LVGL task; the duty takes effect on the next PWM cycle.
+    esp_err_t err = ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, backlight_duty(percent));
+    return err == ESP_OK ? ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0) : err;
+}
+
 static esp_err_t start_panel(lv_display_t **display)
 {
     const spi_bus_config_t spi = ST77922_PANEL_BUS_QSPI_CONFIG(12, 11, 13, 14, 9, DRAW_PIXELS * 2);
     ESP_RETURN_ON_ERROR(spi_bus_initialize(SPI2_HOST, &spi, SPI_DMA_CH_AUTO), TAG, "QSPI bus");
-    esp_lcd_panel_io_handle_t io;
     const esp_lcd_panel_io_spi_config_t io_cfg = ST77922_PANEL_IO_QSPI_CONFIG(10, NULL, NULL);
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_spi(SPI2_HOST, &io_cfg, &io), TAG, "QSPI panel IO");
     st77922_vendor_config_t vendor = {
@@ -82,12 +98,12 @@ static esp_err_t start_panel(lv_display_t **display)
         .bits_per_pixel = 16,
         .vendor_config = &vendor,
     };
-    esp_lcd_panel_handle_t panel;
     ESP_RETURN_ON_ERROR(esp_lcd_new_panel_st77922(io, &panel_cfg, &panel), TAG, "ST77922");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_reset(panel), TAG, "LCD reset");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_init(panel), TAG, "LCD init");
     ESP_RETURN_ON_ERROR(esp_lcd_panel_disp_on_off(panel, true), TAG, "LCD on");
-    const lvgl_port_cfg_t port = ESP_LVGL_PORT_INIT_CONFIG();
+    lvgl_port_cfg_t port = ESP_LVGL_PORT_INIT_CONFIG();
+    port.task_stack = 10240;
     ESP_RETURN_ON_ERROR(lvgl_port_init(&port), TAG, "LVGL init");
     const lvgl_port_display_cfg_t cfg = {
         .io_handle = io,
@@ -101,8 +117,29 @@ static esp_err_t start_panel(lv_display_t **display)
     };
     *display = lvgl_port_add_disp(&cfg);
     ESP_RETURN_ON_FALSE(*display, ESP_ERR_NO_MEM, TAG, "LVGL display");
-    ESP_RETURN_ON_ERROR(gpio_set_direction(GPIO_NUM_41, GPIO_MODE_OUTPUT), TAG, "Backlight GPIO");
-    return gpio_set_level(GPIO_NUM_41, 1);
+    gpio_deep_sleep_hold_dis();
+    ESP_RETURN_ON_ERROR(gpio_hold_dis(GPIO_NUM_41), TAG, "Release backlight");
+    const ledc_timer_config_t timer = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,
+        .timer_num = LEDC_TIMER_0, .freq_hz = 5000, .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "Backlight PWM");
+    const ledc_channel_config_t channel = {
+        .gpio_num = GPIO_NUM_41, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0, .duty = backlight_duty(device_brightness()),
+    };
+    return ledc_channel_config(&channel);
+}
+
+esp_err_t board_draw_rows(int y, int rows, const void *pixels)
+{
+    return esp_lcd_panel_draw_bitmap(panel, 0, y, WIDTH, y + rows, pixels);
+}
+
+esp_err_t board_wait_for_pixels(void)
+{
+    // An empty SPI parameter transaction drains outstanding pixel DMA.
+    return esp_lcd_panel_io_tx_param(io, -1, NULL, 0);
 }
 
 esp_err_t board_start(i2c_master_bus_handle_t *bus)

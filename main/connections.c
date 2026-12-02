@@ -1,4 +1,5 @@
 #include "connections.h"
+#include "net_history.h"
 #include "tdq5/tdq5.h"
 #if __has_include("tdq5/local_address.h")
 #include "tdq5/local_address.h"
@@ -8,6 +9,7 @@
 #include <string.h>
 #include "esp_check.h"
 #include "esp_event.h"
+#include "esp_timer.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_wifi.h"
@@ -24,6 +26,23 @@ static const char *TAG = "connections";
 static SemaphoreHandle_t lock;
 static net_view_t views[2];
 static char target[2][42];
+static net_peer_t joining[2];
+static char joining_password[65];
+static TaskHandle_t wifi_worker;
+static bool wifi_auto = true;
+static bool editing_password;
+static unsigned next_profile, failed_attempts;
+static int64_t retry_at, join_deadline;
+static void start_connection(radio_t radio, const net_peer_t *peer, const char *password, bool automatic);
+
+// Called under the radio lock. Manual disconnect retains priority until the next join or boot.
+static void retry_later(void)
+{
+    if (failed_attempts < 5) ++failed_attempts;
+    unsigned seconds = 1U << failed_attempts;
+    retry_at = esp_timer_get_time() + seconds * 1000000LL;
+    ESP_LOGI("reconnect", "Next saved Wi-Fi attempt in %u s", seconds);
+}
 static uint8_t own_addr_type;
 static uint16_t conn_handle = BLE_HS_CONN_HANDLE_NONE;
 static TickType_t connected_at;
@@ -52,6 +71,7 @@ static void set_locked(radio_t radio, net_phase_t phase, const char *text)
     views[radio].phase = phase;
     strlcpy(views[radio].status, text, sizeof(views[radio].status));
     ++views[radio].revision;
+    if (radio == RADIO_WIFI && wifi_worker) xTaskNotifyGive(wifi_worker);
 }
 
 static void set_state(radio_t radio, net_phase_t phase, const char *text)
@@ -80,7 +100,7 @@ static void wifi_scan_done(const wifi_event_sta_scan_done_t *done)
     if (done->status || !records || esp_wifi_scan_get_ap_records(&count, records) != ESP_OK) {
         free(records);
         esp_wifi_clear_ap_list();
-        set_state(RADIO_WIFI, NET_IDLE, "Scan failed. Tap Scan to retry.");
+        set_state(RADIO_WIFI, NET_IDLE, "扫描失败，请重试");
         return;
     }
     xSemaphoreTake(lock, portMAX_DELAY);
@@ -94,7 +114,7 @@ static void wifi_scan_done(const wifi_event_sta_scan_done_t *done)
         p->type = records[i].authmode;
         p->rssi = records[i].rssi;
     }
-    set_locked(RADIO_WIFI, NET_IDLE, view->count ? "Select a network" : "No networks found");
+    set_locked(RADIO_WIFI, NET_IDLE, view->count ? "点选要连接的网络" : "未发现网络");
     ESP_LOGI(TAG, "Wi-Fi scan: %d visible networks", view->count);
     xSemaphoreGive(lock);
     free(records);
@@ -118,14 +138,24 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP && (phase == NET_JOIN || phase == NET_UP)) {
         ip_event_got_ip_t *ip = data;
         snprintf(msg, sizeof(msg), "%s  " IPSTR, target[RADIO_WIFI], IP2STR(&ip->ip_info.ip));
+        if (phase == NET_JOIN) {
+            if (!history_save(RADIO_WIFI, &joining[RADIO_WIFI], joining_password))
+                strlcat(msg, " (save failed)", sizeof(msg));
+            explicit_bzero(joining_password, sizeof(joining_password));
+        }
+        wifi_auto = true;
+        failed_attempts = next_profile = 0;
         set_locked(RADIO_WIFI, NET_UP, msg);
         ESP_LOGI(TAG, "Wi-Fi acquired an IP address");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_CONNECTED && phase == NET_JOIN) {
-        set_locked(RADIO_WIFI, NET_JOIN, "Connected to AP, waiting for IP...");
+        set_locked(RADIO_WIFI, NET_JOIN, "已连上热点，正在获取 IP");
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED && phase != NET_SCAN) {
         wifi_event_sta_disconnected_t *lost = data;
-        snprintf(msg, sizeof(msg), "Link failed (reason %u). Check signal / password.", lost->reason);
-        set_locked(RADIO_WIFI, NET_IDLE, phase == NET_LEAVE ? "Disconnected" : msg);
+        explicit_bzero(joining_password, sizeof(joining_password));
+        ESP_LOGI("reconnect", "Wi-Fi disconnected reason %u", lost->reason);
+        if (wifi_auto) retry_later();
+        snprintf(msg, sizeof(msg), "连接失败（%u），请检查信号和密码", lost->reason);
+        set_locked(RADIO_WIFI, NET_IDLE, phase == NET_LEAVE && !wifi_auto ? "已断开" : msg);
     }
     xSemaphoreGive(lock);
 }
@@ -270,7 +300,7 @@ static int plug_service(uint16_t handle, const struct ble_gatt_error *error,
                                has_provisioning ? "Mesh provisioning service present" : "No known control service found";
             set_locked(RADIO_BLE, NET_UP, info);
         } else {
-            set_locked(RADIO_BLE, NET_UP, "Connected; service discovery failed");
+            set_locked(RADIO_BLE, NET_UP, "已连接，服务查询失败");
         }
     }
     if (error->status && conn_handle == handle && !start) inspecting_services = false;
@@ -300,7 +330,7 @@ void net_inspect_ble_services(void)
     mi_characteristics = 0;
     previous_channel = -1;
     memset(plug_channels, 0, sizeof(plug_channels));
-    set_locked(RADIO_BLE, NET_UP, "Reading public BLE services...");
+    set_locked(RADIO_BLE, NET_UP, "正在查询蓝牙服务…");
     xSemaphoreGive(lock);
     int rc = ble_gattc_disc_all_svcs(handle, plug_service, NULL);
     if (rc) {
@@ -327,7 +357,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     switch (event->type) {
     case BLE_GAP_EVENT_DISC_COMPLETE:
         if (v->phase == NET_SCAN) {
-            set_locked(RADIO_BLE, NET_IDLE, v->count ? "Select a BLE device" : "No connectable devices found");
+            set_locked(RADIO_BLE, NET_IDLE, v->count ? "点选要连接的蓝牙设备" : "未发现可连接的蓝牙设备");
             int plugs = 0;
             for (int i = 0; i < v->count; ++i) {
                 plugs += v->peers[i].tdq5;
@@ -348,12 +378,14 @@ static int gap_event(struct ble_gap_event *event, void *arg)
             ESP_LOGI(TAG, "BLE link established: %s", target[RADIO_BLE]);
             if (v->phase == NET_LEAVE) cancel = conn_handle;
             else {
-                snprintf(msg, sizeof(msg), "Connected: %s", target[RADIO_BLE]);
+                snprintf(msg, sizeof(msg), "已连接：%s", target[RADIO_BLE]);
+                if (!history_save(RADIO_BLE, &joining[RADIO_BLE], NULL))
+                    strlcat(msg, " (save failed)", sizeof(msg));
                 set_locked(RADIO_BLE, NET_UP, msg);
                 inspect = selected_tdq5;
             }
         } else {
-            snprintf(msg, sizeof(msg), "Connection ended (code %d)", event->connect.status);
+            snprintf(msg, sizeof(msg), "连接结束（%d）", event->connect.status);
             ESP_LOGW(TAG, "%s", msg);
             set_locked(RADIO_BLE, NET_IDLE, msg);
         }
@@ -371,7 +403,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
         tdq5_end();
         v->plug_session = v->plug_controls = false;
         inspecting_services = false;
-        set_locked(RADIO_BLE, NET_IDLE, v->phase == NET_LEAVE ? "Disconnected" : msg);
+        set_locked(RADIO_BLE, NET_IDLE, v->phase == NET_LEAVE ? "已断开" : msg);
         break;
     }
     default: break;
@@ -386,7 +418,7 @@ static void ble_sync(void)
 {
     int rc = ble_hs_util_ensure_addr(0);
     if (!rc) rc = ble_hs_id_infer_auto(0, &own_addr_type);
-    set_state(RADIO_BLE, rc ? NET_OFF : NET_IDLE, rc ? "BLE address unavailable" : "Ready to scan");
+    set_state(RADIO_BLE, rc ? NET_OFF : NET_IDLE, rc ? "蓝牙地址不可用" : "可扫描附近设备");
     if (!rc) net_scan(RADIO_BLE);
 }
 
@@ -397,7 +429,7 @@ static void ble_reset(int reason)
     tdq5_end();
     views[RADIO_BLE].plug_session = views[RADIO_BLE].plug_controls = false;
     inspecting_services = false;
-    set_locked(RADIO_BLE, NET_OFF, "BLE restarting...");
+    set_locked(RADIO_BLE, NET_OFF, "蓝牙重启中…");
     xSemaphoreGive(lock);
 }
 
@@ -407,21 +439,72 @@ static void ble_host(void *arg)
     nimble_port_freertos_deinit();
 }
 
+static void reconnect_saved(void *arg)
+{
+    net_peer_t saved[NET_HISTORY_LIMIT];
+    for (;;) {
+        TickType_t wait = portMAX_DELAY;
+        int choice = -1;
+        bool expired = false;
+        xSemaphoreTake(lock, portMAX_DELAY);
+        net_phase_t phase = views[RADIO_WIFI].phase;
+        if (wifi_auto && phase == NET_JOIN) {
+            int64_t delay_us = join_deadline - esp_timer_get_time();
+            if (delay_us > 0) wait = pdMS_TO_TICKS((uint32_t)(delay_us / 1000)) + 1;
+            else {
+                set_locked(RADIO_WIFI, NET_LEAVE, "自动连接超时，正在重试…");
+                expired = true;
+            }
+        } else if (wifi_auto && !editing_password && phase == NET_IDLE) {
+            int count = history_list(RADIO_WIFI, saved);
+            if (count > 0) {
+                int64_t delay_us = retry_at - esp_timer_get_time();
+                if (delay_us <= 0) choice = next_profile % count;
+                else wait = pdMS_TO_TICKS((uint32_t)(delay_us / 1000)) + 1;
+            }
+        }
+        xSemaphoreGive(lock);
+        if (expired) {
+            ESP_LOGW("reconnect", "Saved Wi-Fi did not obtain an IP within 30 s");
+            if (esp_wifi_disconnect() != ESP_OK) {
+                xSemaphoreTake(lock, portMAX_DELAY);
+                if (views[RADIO_WIFI].phase == NET_LEAVE && wifi_auto) {
+                    retry_later();
+                    set_locked(RADIO_WIFI, NET_IDLE, "等待重新连接 Wi-Fi");
+                }
+                xSemaphoreGive(lock);
+            }
+            continue;
+        }
+        if (choice >= 0) {
+            start_connection(RADIO_WIFI, &saved[choice], NULL, true);
+            continue;
+        }
+        ulTaskNotifyTake(pdTRUE, wait);
+    }
+}
+
 void connections_start(void)
 {
     lock = xSemaphoreCreateMutex();
     if (!lock) return;
     if (nvs_flash_init() != ESP_OK) {
-        set_state(RADIO_WIFI, NET_OFF, "NVS unavailable");
-        set_state(RADIO_BLE, NET_OFF, "NVS unavailable");
+        set_state(RADIO_WIFI, NET_OFF, "设置存储不可用");
+        set_state(RADIO_BLE, NET_OFF, "设置存储不可用");
         return;
     }
+    history_open();
     esp_err_t err = wifi_start();
-    set_state(RADIO_WIFI, err ? NET_OFF : NET_IDLE, err ? esp_err_to_name(err) : "Ready to scan");
-    if (!err) net_scan(RADIO_WIFI);
-    set_state(RADIO_BLE, NET_OFF, "Starting BLE...");
+    set_state(RADIO_WIFI, err ? NET_OFF : NET_IDLE, err ? esp_err_to_name(err) : "可扫描附近设备");
+    if (!err) {
+        net_peer_t saved[NET_HISTORY_LIMIT];
+        if (!history_list(RADIO_WIFI, saved)) net_scan(RADIO_WIFI);
+        if (xTaskCreate(reconnect_saved, "wifi_rejoin", 4096, NULL, 4, &wifi_worker) != pdPASS)
+            ESP_LOGE("reconnect", "Cannot start saved Wi-Fi worker");
+    }
+    set_state(RADIO_BLE, NET_OFF, "正在启动蓝牙…");
     if (nimble_port_init() != ESP_OK) {
-        set_state(RADIO_BLE, NET_OFF, "BLE init failed");
+        set_state(RADIO_BLE, NET_OFF, "蓝牙初始化失败");
         return;
     }
     ble_hs_cfg.reset_cb = ble_reset;
@@ -435,8 +518,9 @@ void net_scan(radio_t radio)
     if (!lock) return;
     xSemaphoreTake(lock, portMAX_DELAY);
     if (views[radio].phase != NET_IDLE) { xSemaphoreGive(lock); return; }
+    if (radio == RADIO_WIFI) retry_at = esp_timer_get_time() + 15000000;
     views[radio].count = 0;
-    set_locked(radio, NET_SCAN, "Scanning...");
+    set_locked(radio, NET_SCAN, "正在扫描…");
     xSemaphoreGive(lock);
     int rc;
     if (radio == RADIO_WIFI) rc = esp_wifi_scan_start(NULL, false);
@@ -444,7 +528,7 @@ void net_scan(radio_t radio)
         struct ble_gap_disc_params scan = {.passive = 0, .filter_duplicates = 1};
         rc = ble_gap_disc(own_addr_type, 5000, &scan, gap_event, NULL);
     }
-    if (rc) set_state(radio, NET_IDLE, "Could not scan. Try again.");
+    if (rc) set_state(radio, NET_IDLE, "扫描失败，请重试");
 }
 
 bool wifi_personal(const net_peer_t *p)
@@ -454,40 +538,116 @@ bool wifi_personal(const net_peer_t *p)
            p->type == WIFI_AUTH_WPA2_WPA3_PSK;
 }
 
-void net_connect(radio_t radio, const net_peer_t *p, const char *password)
+static void start_connection(radio_t radio, const net_peer_t *p, const char *password, bool automatic)
 {
     if (radio == RADIO_BLE && !p->connectable) return;
+    wifi_config_t cfg = {0};
     xSemaphoreTake(lock, portMAX_DELAY);
     if (views[radio].phase != NET_IDLE) { xSemaphoreGive(lock); return; }
+    if (automatic && (!wifi_auto || editing_password || retry_at > esp_timer_get_time())) {
+        xSemaphoreGive(lock);
+        return;
+    }
+    joining[radio] = *p;
+    if (radio == RADIO_WIFI) {
+        if (password) strlcpy(joining_password, password, sizeof(joining_password));
+        else if (!history_lookup(radio, p, joining_password)) { xSemaphoreGive(lock); return; }
+        memcpy(cfg.sta.password, joining_password, strnlen(joining_password, sizeof(cfg.sta.password)));
+        wifi_auto = automatic;
+        if (automatic) {
+            ++next_profile;
+            join_deadline = esp_timer_get_time() + 30000000;
+            ESP_LOGI("reconnect", "Joining saved Wi-Fi");
+        }
+    }
     if (radio == RADIO_BLE) {
         selected_tdq5 = p->tdq5;
         selected_own = is_own_plug(p->type, p->addr);
     }
     strlcpy(target[radio], p->name[0] ? p->name : "BLE device", sizeof(target[radio]));
-    set_locked(radio, NET_JOIN, "Connecting...");
-    xSemaphoreGive(lock);
+    set_locked(radio, NET_JOIN, automatic ? "正在连接已保存的 Wi-Fi…" : "正在连接…");
     int rc;
     if (radio == RADIO_WIFI) {
-        wifi_config_t cfg = {0};
         memcpy(cfg.sta.ssid, p->name, strnlen(p->name, sizeof(cfg.sta.ssid)));
         memcpy(cfg.sta.bssid, p->addr, 6);
-        cfg.sta.bssid_set = true;
+        cfg.sta.bssid_set = password != NULL;
+        cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
+        cfg.sta.failure_retry_cnt = 1;
         cfg.sta.threshold.authmode = p->type;
+        // A saved transition-mode network may advertise either member of the pair.
+        if (!password && p->type == WIFI_AUTH_WPA2_WPA3_PSK) cfg.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+        if (!password && p->type == WIFI_AUTH_WPA_WPA2_PSK) cfg.sta.threshold.authmode = WIFI_AUTH_WPA_PSK;
         cfg.sta.sae_pwe_h2e = WPA3_SAE_PWE_BOTH;
         cfg.sta.pmf_cfg.capable = true;
-        memcpy(cfg.sta.password, password, strnlen(password, sizeof(cfg.sta.password)));
         rc = esp_wifi_set_config(WIFI_IF_STA, &cfg);
+        explicit_bzero(&cfg, sizeof(cfg));
         if (!rc) rc = esp_wifi_connect();
     } else {
         ble_addr_t addr = {.type = p->type};
         memcpy(addr.val, p->addr, 6);
+        xSemaphoreGive(lock);
         rc = ble_gap_connect(own_addr_type, &addr, 15000, NULL, gap_event, NULL);
+        if (!rc) return;
+        xSemaphoreTake(lock, portMAX_DELAY);
     }
     if (rc) {
         char msg[72];
-        snprintf(msg, sizeof(msg), "Could not connect (code %d)", rc);
-        set_state(radio, NET_IDLE, msg);
+        snprintf(msg, sizeof(msg), "连接失败（%d）", rc);
+        if (radio == RADIO_WIFI && wifi_auto) retry_later();
+        set_locked(radio, NET_IDLE, msg);
     }
+    xSemaphoreGive(lock);
+}
+
+void net_connect(radio_t radio, const net_peer_t *p, const char *password)
+{
+    start_connection(radio, p, password, false);
+}
+
+void net_wifi_editing(bool editing)
+{
+    if (!lock) return;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    editing_password = editing;
+    if (wifi_worker) xTaskNotifyGive(wifi_worker);
+    xSemaphoreGive(lock);
+}
+
+net_phase_t net_wifi_phase(void)
+{
+    if (!lock) return NET_OFF;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_phase_t phase = views[RADIO_WIFI].phase;
+    xSemaphoreGive(lock);
+    return phase;
+}
+
+int net_saved(radio_t radio, net_peer_t peers[NET_HISTORY_LIMIT])
+{
+    if (!lock) return 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    int count = history_list(radio, peers);
+    xSemaphoreGive(lock);
+    return count;
+}
+
+bool net_known(radio_t radio, const net_peer_t *peer)
+{
+    if (!lock) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool found = history_lookup(radio, peer, NULL);
+    xSemaphoreGive(lock);
+    return found;
+}
+
+bool net_forget(radio_t radio, const net_peer_t *peer)
+{
+    if (!lock) return false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    bool ok = history_forget(radio, peer);
+    ++views[radio].revision;
+    xSemaphoreGive(lock);
+    return ok;
 }
 
 void net_disconnect(radio_t radio)
@@ -496,7 +656,8 @@ void net_disconnect(radio_t radio)
     net_phase_t prev = views[radio].phase;
     if (prev != NET_UP && prev != NET_JOIN) { xSemaphoreGive(lock); return; }
     uint16_t handle = conn_handle;
-    set_locked(radio, NET_LEAVE, "Disconnecting...");
+    if (radio == RADIO_WIFI) wifi_auto = false;
+    set_locked(radio, NET_LEAVE, "正在断开…");
     xSemaphoreGive(lock);
     int rc;
     if (radio == RADIO_WIFI) rc = esp_wifi_disconnect();
@@ -504,7 +665,7 @@ void net_disconnect(radio_t radio)
     else rc = ble_gap_terminate(handle, BLE_ERR_REM_USER_CONN_TERM);
     if (rc) {
         xSemaphoreTake(lock, portMAX_DELAY);
-        if (views[radio].phase == NET_LEAVE) set_locked(radio, prev, "Disconnect failed. Retry.");
+        if (views[radio].phase == NET_LEAVE) set_locked(radio, prev, "断开失败，请重试");
         xSemaphoreGive(lock);
     }
 }
@@ -528,7 +689,7 @@ void net_plug_control(int action)
     if (v->phase == NET_UP && v->plug_controls &&
         (action == TDQ5_READ || action == TDQ5_OFF || action == TDQ5_ON) && tdq5_request(link_id, action)) {
         v->plug_controls = false;
-        set_locked(RADIO_BLE, NET_UP, action == TDQ5_READ ? "Reading USB power..." : "Switching USB power...");
+        set_locked(RADIO_BLE, NET_UP, action == TDQ5_READ ? "正在读取 USB 开关…" : "正在切换 USB 开关…");
     }
     xSemaphoreGive(lock);
 }
