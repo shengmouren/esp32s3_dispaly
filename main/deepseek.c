@@ -222,9 +222,9 @@ char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, 
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"selection\":{\"type\":\"string\","
         "\"description\":\"曲库 ID 或 next、previous、stop。缺省 akatsuki。\"}},\"additionalProperties\":false}}}") : NULL;
     cJSON *weather = cJSON_Parse("{\"type\":\"function\",\"function\":{\"name\":\"get_current_weather\","
-        "\"description\":\"查询当前天气。用户询问现在的气温或天气时必须调用。省略地点时沿用上次城市。\","
+        "\"description\":\"用户询问当前天气或气温时直接调用。只给市名也立即查询；仅在工具返回多个同名地点后追问。\","
         "\"parameters\":{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\","
-        "\"description\":\"用户所说的城市名称，不加省份。未指定时传空字符串。\"}},\"additionalProperties\":false}}}");
+        "\"description\":\"保留用户说出的地名和市、区、县后缀。用户补充省份时结合上一轮地名，未指定地点传空字符串。\"}},\"additionalProperties\":false}}}");
     bool tools_ready = tools && weather && cJSON_AddItemToArray(tools, weather);
     if (!tools_ready) cJSON_Delete(weather);
     if (available && !(tools && music && cJSON_AddItemToArray(tools, music))) {

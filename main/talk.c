@@ -26,6 +26,7 @@ typedef enum { IDLE, RECORDING, BUSY, PLAYING } state_t;
 // Widgets and state are accessed under the LVGL lock. The audio task owns the buffers.
 static lv_obj_t *page, *back, *wifi, *talk, *status, *conversation, *dialog_text;
 static lv_obj_t *music, *prev, *next, *voice_command;
+static lv_obj_t *weather_link;
 static int current_track = MUSIC_DEFAULT, desired_track;
 static unsigned available_tracks;
 typedef enum { CONTINUE_MUSIC, STOP_MUSIC, ASK_MUSIC } music_exit_t;
@@ -192,7 +193,12 @@ static int ask_once(char *message, size_t size)
         free(answer);
         answer = malloc(WEATHER_REPORT_BYTES);
         if (!answer) { result = "天气回答内存不足"; goto finish; }
-        weather_query(ds.weather_city, answer);
+        if (weather_query(ds.weather_city, answer)) {
+            lvgl_port_lock(0);
+            lv_obj_set_width(status, 340);
+            lv_obj_set_hidden(weather_link, false);
+            lvgl_port_unlock();
+        }
     }
     progress(ds.music_command != MUSIC_NO_COMMAND ? "正在处理音乐指令" : "正在合成语音", question, answer);
     free(previous_question); previous_question = question; question = NULL;
@@ -214,6 +220,8 @@ finish:
 
 static void begin_recording(void)
 {
+    lv_obj_set_hidden(weather_link, true);
+    lv_obj_set_width(status, 452);
     atomic_store(&stop, false);
     atomic_store(&cancel, false);
     set_state(RECORDING, "正在听，停顿 3 秒自动发送");
@@ -357,6 +365,8 @@ void talk_open(lv_event_t *event)
     lv_obj_set_style_text_color(status, lv_color_hex(UI_MUTED), 0);
     lv_obj_set_width(status, 452);
     talk = button("开始说话", 12, 262, 302, tap);
+    weather_link = ui_button_at(page, "七日天气", 365, 214, 103, 43, false, weather_open, NULL);
+    lv_obj_set_hidden(weather_link, true);
     music = button("本地播放", 324, 262, 144, local_music);
     prev = button("上一首", 12, 262, 96, music_control);
     next = button("下一首", 116, 262, 96, music_control);
