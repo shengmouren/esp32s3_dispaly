@@ -33,7 +33,7 @@ static const lv_image_dsc_t startup = {
 };
 
 static lv_obj_t *status, *card_status, *flag_tile;
-static lv_obj_t *wake_hint;
+static lv_obj_t *wake_hint, *video_button;
 static lv_obj_t *audio_buttons[3], *wifi_button, *ble_button, *chat_button;
 static QueueHandle_t commands;
 static lv_obj_t *idle_flag;
@@ -106,7 +106,7 @@ static void wake_display(lv_event_t *event)
 
 static void show_flag(lv_event_t *event)
 {
-    if (idle_flag || !flag_available || talk_busy()) return;
+    if (idle_flag || !flag_available || talk_busy() || video_movie_active()) return;
     flag_loops = flag_changes = 0;
     have_pixels = false;
     idle_flag = idle_movie_open(lv_layer_top());
@@ -164,7 +164,7 @@ static void check_wake(lv_timer_t *timer)
         lv_label_set_text(wake_hint, wake_word_ready() ? "喊「大肥鱼」开始对话" : "唤醒不可用，可点语音对话");
         shown = true;
     }
-    if (talk_busy() || lv_obj_has_state(audio_buttons[RECORD], LV_STATE_DISABLED) || !wake_word_take()) return;
+    if (video_movie_active() || talk_busy() || lv_obj_has_state(audio_buttons[RECORD], LV_STATE_DISABLED) || !wake_word_take()) return;
     if (idle_flag) lv_obj_delete(idle_flag);
     lv_display_trigger_activity(NULL);
     talk_wake();
@@ -180,6 +180,7 @@ static void on_press(lv_event_t *event)
         if (in) lv_indev_wait_release(in);
         for (int i = 0; i < 3; ++i) lv_obj_add_state(audio_buttons[i], LV_STATE_DISABLED);
         lv_obj_add_state(chat_button, LV_STATE_DISABLED);
+        lv_obj_add_state(video_button, LV_STATE_DISABLED);
         lv_label_set_text(status, busy[action]);
         ESP_LOGI(TAG, "%s", busy[action]);
     }
@@ -259,7 +260,8 @@ static void make_home(lv_obj_t *logo)
     lv_obj_t *flag_caption = lv_label_create(flag_tile);
     lv_label_set_text(flag_caption, "播放待机旗帜");
     lv_obj_align(flag_caption, LV_ALIGN_BOTTOM_MID, 0, -12);
-    ui_button_at(screen, "天气", 12, 196, 165, 44, false, weather_open, NULL);
+    ui_button_at(screen, "天气", 12, 196, 78, 44, false, weather_open, NULL);
+    video_button = ui_button_at(screen, "视频", 97, 196, 80, 44, false, video_library_open, NULL);
 
     chat_button = make_button(screen, "DeepSeek  语音对话", 189, 52, 279, 58, talk_open, LV_EVENT_CLICKED, 0);
     button_icon(chat_button, LV_SYMBOL_RIGHT, LV_ALIGN_RIGHT_MID, -13);
@@ -368,6 +370,7 @@ void app_main(void)
         lv_label_set_text(status, message);
         lv_obj_remove_state(audio_buttons[RECORD], LV_STATE_DISABLED);
         lv_obj_remove_state(chat_button, LV_STATE_DISABLED);
+        lv_obj_remove_state(video_button, LV_STATE_DISABLED);
         wake_word_pause(false);
         if (have_clip) lv_obj_remove_state(audio_buttons[PLAY], LV_STATE_DISABLED);
         if (have_clip && card_ready) lv_obj_remove_state(audio_buttons[SAVE], LV_STATE_DISABLED);

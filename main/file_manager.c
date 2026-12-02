@@ -2,6 +2,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include "idle_movie.h"
+#include "talk.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "ff.h"
@@ -17,12 +20,24 @@ typedef struct {
     FILINFO entries[PER_PAGE + 1];
     char *path;
     unsigned offset, skip, count, selected;
-    bool opened;
+    bool opened, videos;
 } browser_t;
 static browser_t *fs;
 
 static void show_page(unsigned offset, bool forward);
 static void choose(lv_event_t *e);
+
+static bool video_file(const FILINFO *f)
+{
+    const char *ext = strrchr(f->fname, '.');
+    return !(f->fattrib & AM_DIR) && ext &&
+        (!strcasecmp(ext, ".mjp") || !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg"));
+}
+
+static void video_status(const char *message)
+{
+    if (fs && fs->videos) lv_label_set_text(fs->path_label, message);
+}
 
 static char *entry_path(const char *name)
 {
@@ -69,7 +84,8 @@ static void render(void)
     lv_obj_set_state(fs->prev, LV_STATE_DISABLED, fs->offset == 0);
     lv_obj_set_state(fs->next, LV_STATE_DISABLED, fs->count <= PER_PAGE);
     lv_label_set_text_fmt(fs->number, "第 %u 页", fs->offset / PER_PAGE + 1);
-    if (!fs->count) ui_label_at(fs->list, "目录为空", 0, 0, 390);
+    if (!fs->count) ui_label_at(fs->list, fs->videos ?
+        "没有可播放的视频。将转换后的 MJPEG 文件复制到 /video，再点刷新。" : "目录为空", 0, 0, 410);
     for (unsigned i = 0; i < fs->count && i < PER_PAGE; ++i) {
         const FILINFO *info = &fs->entries[i];
         lv_obj_t *row = ui_button_at(fs->list, info->fname, 0, 0, 437, 45, false, choose, (void *)(uintptr_t)i);
@@ -105,6 +121,7 @@ static void read_batch(lv_timer_t *timer)
             break;
         }
         if (!strcmp(f->fname, ".") || !strcmp(f->fname, "..")) continue;
+        if (fs->videos && !video_file(f)) continue;
         if (fs->skip) { --fs->skip; continue; }
         ++fs->count;
     }
@@ -124,7 +141,7 @@ static void show_page(unsigned offset, bool forward)
     lv_obj_add_state(fs->prev, LV_STATE_DISABLED);
     lv_obj_add_state(fs->next, LV_STATE_DISABLED);
     if (!fs->path) { lv_label_set_text(fs->summary, "TF 卡未挂载"); return; }
-    lv_label_set_text(fs->path_label, strchr(fs->path, ':') + 1);
+    lv_label_set_text(fs->path_label, fs->videos ? "/video   点文件播放，轻点画面退出" : strchr(fs->path, ':') + 1);
     if (forward) {
         fs->entries[0] = fs->entries[PER_PAGE];
         fs->count = 1;
@@ -150,7 +167,7 @@ static void back(lv_event_t *e)
 {
     char *slash = fs->path ? strrchr(fs->path, '/') : NULL;
     const char *root = storage_root();
-    if (slash && root && strcmp(fs->path, root)) {
+    if (!fs->videos && slash && root && strcmp(fs->path, root)) {
         if (slash == strchr(fs->path, '/')) slash[1] = 0; else *slash = 0;
         show_page(0, false);
         return;
@@ -252,6 +269,15 @@ static void choose(lv_event_t *e)
 {
     fs->selected = (unsigned)(uintptr_t)lv_event_get_user_data(e);
     FILINFO *f = &fs->entries[fs->selected];
+    if (fs->videos) {
+        char *path = NULL;
+        if (talk_busy()) { video_status("语音任务进行中，请稍后播放"); return; }
+        if (asprintf(&path, "/sdcard/video/%s", f->fname) < 0) { video_status("视频路径内存不足"); return; }
+        if (!video_movie_open(lv_layer_top(), path, video_status))
+            video_status("打开失败，请检查卡和视频格式");
+        free(path);
+        return;
+    }
     if (f->fattrib & AM_DIR) {
         char *path = entry_path(f->fname);
         if (!path) { lv_label_set_text(fs->summary, "内存不足"); return; }
@@ -267,15 +293,24 @@ static void choose(lv_event_t *e)
     ui_button_at(fs->dialog, "删除文件", 246, 249, 222, 54, false, delete_dialog, NULL);
 }
 
-void file_manager_open(lv_event_t *e)
+static void open_browser(bool videos)
 {
     if (fs) return;
     fs = heap_caps_calloc(1, sizeof(*fs), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!fs) return;
-    fs->path = storage_root() ? strdup(storage_root()) : NULL;
+    fs->videos = videos;
+    if (storage_root()) {
+        if (videos) {
+            char *dir;
+            if (asprintf(&dir, "%svideo", storage_root()) >= 0) {
+                fs->path = dir;
+                if (f_mkdir(dir) == FR_OK) storage_changed();
+            }
+        } else fs->path = strdup(storage_root());
+    }
     fs->page = ui_page(lv_screen_active());
     ui_button_at(fs->page, "返回", 12, 6, 66, 44, false, back, NULL);
-    ui_label_at(fs->page, "TF 卡管理", 91, 18, 110);
+    ui_label_at(fs->page, videos ? "视频播放" : "TF 卡管理", 91, 18, 110);
     fs->summary = ui_label_at(fs->page, "", 198, 18, 270);
     lv_obj_set_style_text_align(fs->summary, LV_TEXT_ALIGN_RIGHT, 0);
     fs->path_label = ui_label_at(fs->page, "/", 14, 55, 447);
@@ -294,3 +329,6 @@ void file_manager_open(lv_event_t *e)
     capacity();
     show_page(0, false);
 }
+
+void file_manager_open(lv_event_t *event) { open_browser(false); }
+void video_library_open(lv_event_t *event) { open_browser(true); }

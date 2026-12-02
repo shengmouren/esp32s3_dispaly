@@ -265,6 +265,22 @@ esp_err_t voice_play_reply(FILE *pcm24)
     return err == ESP_OK ? mute : err;
 }
 
+esp_err_t voice_play_video(FILE *pcm16, const atomic_bool *stop)
+{
+    if (!codec) return ESP_ERR_INVALID_STATE;
+    int16_t pcm[640];
+    esp_err_t err = gpio_set_level(amp_enable_n, 0);
+    while (err == ESP_OK && !atomic_load(stop)) {
+        size_t n = fread(pcm, 1, sizeof(pcm), pcm16);
+        if (ferror(pcm16) || n % 2) { err = ESP_FAIL; break; }
+        if (!n) break;
+        err = esp_codec_dev_write(codec, pcm, n);
+    }
+    if (!atomic_load(stop) && err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(110));
+    esp_err_t mute = gpio_set_level(amp_enable_n, 1);
+    return err == ESP_OK ? mute : err;
+}
+
 esp_err_t voice_play_song(int track, const atomic_bool *stop, uint64_t *position)
 {
     if (track < 0 || track >= MUSIC_COUNT) return ESP_ERR_INVALID_ARG;

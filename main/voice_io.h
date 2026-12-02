@@ -21,4 +21,5 @@ esp_err_t voice_record_question(int16_t *samples, size_t capacity, const atomic_
 esp_err_t voice_read_pcm(int16_t *samples, size_t count);
 esp_err_t voice_play(const int16_t *samples, size_t count);
 esp_err_t voice_play_reply(FILE *pcm24);
+esp_err_t voice_play_video(FILE *pcm16, const atomic_bool *stop);
 esp_err_t voice_play_song(int track, const atomic_bool *stop, uint64_t *position);

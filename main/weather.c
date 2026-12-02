@@ -325,4 +325,3 @@ void weather_open(lv_event_t *event)
     lv_obj_add_event_cb(keyboard, search, LV_EVENT_READY, NULL);
     lv_obj_add_event_cb(keyboard, hide_keys, LV_EVENT_CANCEL, NULL);
 }
-
