@@ -1,4 +1,5 @@
 #include "wake_word.h"
+#include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6,20 +7,56 @@
 #include "esp_log.h"
 #include "esp_mn_models.h"
 #include "esp_mn_speech_commands.h"
+#include "esp_timer.h"
 #include "esp_vad.h"
 #include "model_path.h"
 #include "voice_io.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/task.h"
 
 static atomic_bool ready, failed, pending, paused;
 static atomic_uint generation;
 
+enum { QUEUE_FRAMES = 48, HISTORY_FRAMES = 16 };
+
+typedef struct {
+    unsigned epoch, sequence;
+    int16_t pcm[] __attribute__((aligned(16)));
+} audio_frame_t;
+
+typedef struct {
+    QueueHandle_t queue;
+    audio_frame_t *capture, *input;
+    size_t chunk;
+} mic_stream_t;
+static mic_stream_t stream;
+
 typedef struct {
     int16_t window[VOICE_SAMPLE_RATE / 100];
     size_t filled;
     vad_handle_t vad;
+    float dc, gain;
 } speech_gate_t;
+
+// Remove mic DC and give quiet syllables headroom. Limit gain immediately on loud
+// blocks and recover it slowly so consonants and vowels retain their relative level.
+static int condition(speech_gate_t *gate, int16_t *pcm, size_t n)
+{
+    int peak = 0;
+    for (size_t i = 0; i < n; ++i) {
+        float x = pcm[i] - gate->dc;
+        gate->dc += 0.01945f * x;
+        pcm[i] = (int16_t)fminf(32767, fmaxf(-32767, x));
+        int magnitude = abs(pcm[i]);
+        if (magnitude > peak) peak = magnitude;
+    }
+    float target = fminf(4.0f, 29000.0f / (peak ? peak : 1));
+    if (target < gate->gain) gate->gain = target;
+    else gate->gain += 0.08f * (target - gate->gain);
+    for (size_t i = 0; i < n; ++i) pcm[i] = (int16_t)(pcm[i] * gate->gain);
+    return peak;
+}
 
 static bool contains_speech(speech_gate_t *gate, const int16_t *pcm, size_t count)
 {
@@ -40,13 +77,63 @@ static bool contains_speech(speech_gate_t *gate, const int16_t *pcm, size_t coun
 
 bool wake_word_ready(void) { return atomic_load(&ready); }
 bool wake_word_failed(void) { return atomic_load(&failed); }
-bool wake_word_take(void) { return atomic_exchange(&pending, false); }
+
+bool wake_word_take(void)
+{
+    if (!atomic_load(&pending)) return false;
+    // Keep the reader stopped while the UI dismisses standby and opens the chat.
+    wake_word_pause(true);
+    return true;
+}
 
 void wake_word_pause(bool pause)
 {
-    atomic_store(&paused, pause);
-    atomic_fetch_add(&generation, 1);
+    if (atomic_exchange(&paused, pause) != pause) atomic_fetch_add(&generation, 1);
     atomic_store(&pending, false);
+}
+
+static void capture_audio(void *arg)
+{
+    audio_frame_t *f = stream.capture;
+    unsigned sequence = 0, epoch = atomic_load(&generation);
+    size_t discard = 0;
+    for (;;) {
+        if (atomic_load(&paused) || atomic_load(&pending)) {
+            vTaskDelay(pdMS_TO_TICKS(15));
+            continue;
+        }
+        f->epoch = atomic_load(&generation);
+        if (epoch != f->epoch) {
+            epoch = f->epoch;
+            discard = VOICE_SAMPLE_RATE / 10;
+        }
+        f->sequence = sequence++;
+        if (voice_read_pcm(f->pcm, stream.chunk) != ESP_OK) { vTaskDelay(pdMS_TO_TICKS(40)); continue; }
+        if (discard) {
+            discard = discard > stream.chunk ? discard - stream.chunk : 0;
+            continue;
+        }
+        if (atomic_load(&paused) || atomic_load(&generation) != epoch) continue;
+        // Never block the I2S reader on inference. Sequence numbers expose a full queue.
+        xQueueSend(stream.queue, f, 0);
+    }
+}
+
+static bool detect(const esp_mn_iface_t *mn, model_iface_data_t *model, int16_t *pcm, unsigned epoch)
+{
+    esp_mn_state_t state = mn->detect(model, pcm);
+    bool hit = false;
+    if (state == ESP_MN_STATE_DETECTED) {
+        esp_mn_results_t *r = mn->get_results(model);
+        if (r && r->num && r->command_id[0] == 1 && !atomic_load(&paused) && atomic_load(&generation) == epoch) {
+            atomic_store(&pending, true);
+            ESP_LOGI("wake", "Wake phrase detected (%.2f)", (double)r->prob[0]);
+            hit = true;
+        }
+    }
+    if (state != ESP_MN_STATE_DETECTING) mn->clean(model);
+    vTaskDelay(1);
+    return hit;
 }
 
 static void listen(void *arg)
@@ -56,72 +143,77 @@ static void listen(void *arg)
     const esp_mn_iface_t *mn = name ? esp_mn_handle_from_name(name) : NULL;
     model_iface_data_t *model = mn ? mn->create(name, 6000) : NULL;
     int chunk = model ? mn->get_samp_chunksize(model) : 0;
-    enum { PRE_ROLL = 3 };
-    int16_t *buffers = chunk > 0 ? heap_caps_aligned_alloc(16, (PRE_ROLL+1) * chunk * sizeof(*buffers), MALLOC_CAP_8BIT) : NULL;
-    int16_t *pcm = buffers;
-    speech_gate_t gate = {.vad = vad_create(VAD_MODE_1)};
-    bool allocated = buffers && gate.vad && esp_mn_commands_alloc(mn, model) == ESP_OK;
-    if (!allocated || mn->get_samp_rate(model) != VOICE_SAMPLE_RATE ||
-        esp_mn_commands_add(1, "da fei yu") != ESP_OK || esp_mn_commands_update()) {
-        ESP_LOGE("wake", "Could not initialize the offline wake phrase");
-        atomic_store(&failed, true);
-        if (allocated) esp_mn_commands_free();
-        if (gate.vad) vad_destroy(gate.vad);
-        free(buffers);
-        if (model) mn->destroy(model);
-        if (models) esp_srmodel_deinit(models);
-        vTaskDelete(NULL);
-        return;
-    }
+    bool commands = false;
+    int16_t *history = NULL;
+    speech_gate_t gate = {.gain = 4.0f};
+    if (chunk <= 0 || mn->get_samp_rate(model) != VOICE_SAMPLE_RATE) goto error;
+    stream.chunk = chunk;
+    size_t bytes = sizeof(audio_frame_t) + chunk * sizeof(int16_t);
+    stream.capture = heap_caps_aligned_alloc(16, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    stream.input = heap_caps_aligned_alloc(16, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    stream.queue = xQueueCreateWithCaps(QUEUE_FRAMES, bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    history = heap_caps_aligned_alloc(16, HISTORY_FRAMES * chunk * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    gate.vad = vad_create(VAD_MODE_1);
+    commands = esp_mn_commands_alloc(mn, model) == ESP_OK;
+    if (!stream.capture || !stream.input || !stream.queue || !history || !gate.vad || !commands ||
+        esp_mn_commands_add(1, "da fei yu") != ESP_OK || esp_mn_commands_update()) goto error;
+    if (xTaskCreatePinnedToCore(capture_audio, "wake_mic", 4096, NULL, 6, NULL, 1) != pdPASS) goto error;
     atomic_store(&ready, true);
     ESP_LOGI("wake", "Offline phrase ready (%s, %d samples)", name, chunk);
-    unsigned epoch = atomic_load(&generation);
-    unsigned history = 0, next = 0;
-    int active_samples = 0;
-    while (true) {
-        if (atomic_load(&paused) || atomic_load(&pending)) {
-            vTaskDelay(pdMS_TO_TICKS(25));
-            continue;
-        }
-        unsigned current = atomic_load(&generation);
-        if (current != epoch) {
+
+    unsigned epoch = atomic_load(&generation), expected = 0, count = 0, next = 0;
+    size_t tail = 0;
+    int64_t last_log = -10000000;
+    audio_frame_t *f = stream.input;
+    for (;;) {
+        if (xQueueReceive(stream.queue, f, portMAX_DELAY) != pdTRUE) continue;
+        if (atomic_load(&paused) || atomic_load(&pending) || f->epoch != atomic_load(&generation)) continue;
+        if (f->epoch != epoch || f->sequence != expected) {
+            if (f->epoch == epoch) ESP_LOGW("wake", "Microphone stream gap: %u frames", f->sequence - expected);
             mn->clean(model);
-            epoch = current;
-            history = next = gate.filled = 0;
-            active_samples = 0;
-            // Drain queued microphone samples left by the speaker before listening again.
-            for (int i = 0; i < 1600 && !atomic_load(&paused); i += chunk)
-                if (voice_read_pcm(pcm, chunk) != ESP_OK) break;
+            epoch = f->epoch;
+            count = next = gate.filled = tail = 0;
+            gate.dc = f->pcm[0]; gate.gain = 4.0f;
         }
-        if (voice_read_pcm(pcm, chunk) != ESP_OK) { vTaskDelay(pdMS_TO_TICKS(40)); continue; }
-        if (atomic_load(&paused) || atomic_load(&generation) != epoch) continue;
-        bool speech = contains_speech(&gate, pcm, chunk);
-        if (!active_samples && !speech) {
-            memcpy(buffers + (1 + next) * chunk, pcm, chunk * sizeof(*pcm));
-            next = (next + 1) % PRE_ROLL;
-            if (history < PRE_ROLL) ++history;
+        expected = f->sequence + 1;
+        int peak = condition(&gate, f->pcm, chunk);
+        bool speech = contains_speech(&gate, f->pcm, chunk);
+        if (!tail && !speech) {
+            memcpy(history + next * chunk, f->pcm, chunk * sizeof(int16_t));
+            next = (next + 1) % HISTORY_FRAMES;
+            if (count < HISTORY_FRAMES) ++count;
             continue;
         }
-        if (!active_samples) {
-            for (unsigned n = 0; n < history; ++n) {
-                unsigned i = (next + PRE_ROLL - history + n) % PRE_ROLL;
-                mn->detect(model, buffers + (1 + i) * chunk);
+        if (!tail) {
+            int64_t now = esp_timer_get_time();
+            if (now - last_log >= 10000000) {
+                ESP_LOGI("wake", "Speech gate opened (mic peak %d)", peak);
+                last_log = now;
             }
-            history = next = 0;
-        }
-        if (speech) active_samples = VOICE_SAMPLE_RATE;
-        else active_samples = active_samples > chunk ? active_samples - chunk : 0;
-        esp_mn_state_t state = mn->detect(model, pcm);
-        if (state == ESP_MN_STATE_DETECTED) {
-            esp_mn_results_t *r = mn->get_results(model);
-            if (r && r->num && r->command_id[0] == 1 && !atomic_load(&paused) && atomic_load(&generation) == epoch) {
-                ESP_LOGI("wake", "Wake phrase detected (%.2f)", (double)r->prob[0]);
-                atomic_store(&pending, true);
+            bool hit = false;
+            for (unsigned i = 0; i < count && !hit && atomic_load(&generation) == epoch; ++i) {
+                unsigned slot = (next + HISTORY_FRAMES - count + i) % HISTORY_FRAMES;
+                hit = detect(mn, model, history + slot * chunk, epoch);
             }
+            count = next = 0;
+            if (hit || atomic_load(&generation) != epoch) continue;
         }
-        if (!active_samples || state != ESP_MN_STATE_DETECTING) mn->clean(model);
-        vTaskDelay(1);
+        if (speech) tail = VOICE_SAMPLE_RATE * 3 / 2;
+        else tail = tail > stream.chunk ? tail - stream.chunk : 0;
+        detect(mn, model, f->pcm, epoch);
+        if (!tail) mn->clean(model);
     }
+
+error:
+    ESP_LOGE("wake", "Could not initialize microphone or offline wake model");
+    atomic_store(&failed, true);
+    if (commands) esp_mn_commands_free();
+    if (gate.vad) vad_destroy(gate.vad);
+    if (stream.queue) vQueueDeleteWithCaps(stream.queue);
+    free(stream.capture); free(stream.input); free(history);
+    if (model) mn->destroy(model);
+    if (models) esp_srmodel_deinit(models);
+    vTaskDelete(NULL);
 }
 
 void wake_word_start(void)

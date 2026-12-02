@@ -163,7 +163,7 @@ static void check_wake(lv_timer_t *timer)
         lv_label_set_text(wake_hint, wake_word_ready() ? "喊「大肥鱼」开始对话" : "唤醒不可用，可点语音对话");
         shown = true;
     }
-    if (!wake_word_take() || talk_busy() || lv_obj_has_state(audio_buttons[RECORD], LV_STATE_DISABLED)) return;
+    if (talk_busy() || lv_obj_has_state(audio_buttons[RECORD], LV_STATE_DISABLED) || !wake_word_take()) return;
     if (idle_flag) lv_obj_delete(idle_flag);
     lv_display_trigger_activity(NULL);
     talk_wake();

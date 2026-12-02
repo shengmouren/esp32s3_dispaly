@@ -177,7 +177,8 @@ void talk_wake(void)
     if (page) {
         lv_obj_move_to_index(page, -1);
         tap(NULL);
-    }
+        ESP_LOGI("talk", "Wake opened conversation; recording=%d", state == RECORDING);
+    } else wake_word_pause(false);
 }
 
 static void local_music_task(void *arg)

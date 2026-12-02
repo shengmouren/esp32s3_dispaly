@@ -51,7 +51,7 @@ TF 卡支持 FAT32 和 exFAT。固件按原有文件系统挂载，卡上的文�
 
 ## 唤醒和自动发送
 
-设备上电工作时，首页、其他操作页和旗帜待机页均可接收唤醒。板子先检测人声，再把包含起音的缓冲片段交给乐鑫中文 MultiNet5 Q8，在本地识别自定义命令 `da fei yu`。录音、播放和处理回答时会暂停唤醒识别，避免扬声器触发下一轮。深度睡眠时麦克风关闭，需要按 RESET 或重新上电。[乐鑫自定义命令词说明](https://docs.espressif.com/projects/esp-sr/zh_CN/latest/esp32s3/speech_command_recognition/README.html)
+设备上电工作时，首页、其他操作页和旗帜待机页均可接收唤醒。对着板边标有 **MIC** 的开孔自然说「大肥鱼」。麦克风持续采集，识别任务保留约半秒起音并补偿弱音，由乐鑫中文 MultiNet5 Q8 在本地匹配 `da fei yu`。录音、播放和处理回答时暂停唤醒。深度睡眠时麦克风关闭，需要按 RESET 或重新上电。[乐鑫自定义命令词说明](https://docs.espressif.com/projects/esp-sr/zh_CN/latest/esp32s3/speech_command_recognition/README.html)
 
 对话录音采样率为 16 kHz，语音活动检测按 20 毫秒分帧。从最后一段人声起连续安静约 3 秒就自动提交，单轮上限为 15 秒。只喊唤醒词后一直安静，会退出收音并等待下次唤醒。录音中可点 **发送** 提前结束，或点 **取消** 丢弃本轮。唤醒和收音支持离线，问答和语音合成需要可联网的 Wi-Fi 及有效密钥。
 
