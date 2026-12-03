@@ -1,6 +1,10 @@
 #include "voice_io.h"
+#include "reply_echo.h"
 #include "device_settings.h"
 #include "esp_vad.h"
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 
 #include <math.h>
@@ -135,6 +139,8 @@ esp_err_t voice_io_init(i2c_master_bus_handle_t bus)
     };
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(tx, &serial), TAG, "TX format");
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(rx, &serial), TAG, "RX format");
+    i2s_event_callbacks_t callbacks = {.on_sent = reply_echo_sent};
+    ESP_RETURN_ON_ERROR(i2s_channel_register_event_callback(tx, &callbacks, NULL), TAG, "Echo reference");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(tx), TAG, "Start TX clocks");
     ESP_RETURN_ON_ERROR(i2s_channel_enable(rx), TAG, "Start RX clocks");
     audio_codec_i2s_cfg_t stream = {.port = I2S_NUM_0, .rx_handle = rx, .tx_handle = tx};
@@ -179,16 +185,16 @@ esp_err_t voice_read_pcm(int16_t *samples, size_t count)
 static esp_err_t capture(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used, vad_handle_t vad)
 {
     ESP_RETURN_ON_FALSE(samples && count && used, ESP_ERR_INVALID_ARG, TAG, "Empty capture buffer");
-    *used = 0;
+    *used = vad ? reply_echo_prefix(samples, count) : 0;
     // RX stays clocked. Discard queued frames and a possible partial frame buffer
     // so the clip contains only samples acquired after the button press.
-    int16_t discard[DMA_FRAMES];
-    for (int i = 0; i < DMA_BUFFERS + 1; ++i) {
+    int16_t discard[DMA_FRAMES] = {0};
+    for (int i = 0; !*used && i < DMA_BUFFERS + 1; ++i) {
         ESP_RETURN_ON_ERROR(voice_read_pcm(discard, DMA_FRAMES), TAG, "Flush input");
     }
-    size_t last_voice = 0;
+    size_t last_voice = *used;
     unsigned voiced = 0;
-    bool heard = false;
+    bool heard = *used != 0;
     while (*used < count && (!stop || !atomic_load(stop))) {
         size_t remaining = count - *used;
         size_t n = remaining < BLOCK_SAMPLES ? remaining : BLOCK_SAMPLES;
@@ -243,13 +249,15 @@ esp_err_t voice_play(const int16_t *samples, size_t count)
     return err == ESP_OK ? mute_err : err;
 }
 
-esp_err_t voice_play_reply(FILE *pcm24)
+esp_err_t voice_play_reply(FILE *pcm24, bool (*take_interrupt)(void), bool *interrupted)
 {
     // Each triple of 24 kHz samples yields two 16 kHz samples. Keep the
     // blocks divisible by three so the conversion stays continuous at boundaries.
     int16_t pcm[960];
+    *interrupted = false;
     esp_err_t err = gpio_set_level(amp_enable_n, 0);
     while (err == ESP_OK) {
+        if (take_interrupt()) { *interrupted = true; break; }
         size_t n = fread(pcm, sizeof(*pcm), 960, pcm24);
         size_t out = 0;
         for (size_t i = 0; i + 2 < n; i += 3) {
@@ -260,7 +268,10 @@ esp_err_t voice_play_reply(FILE *pcm24)
         if (out) err = esp_codec_dev_write(codec, pcm, out * sizeof(*pcm));
         if (n < 960) { if (ferror(pcm24)) err = ESP_FAIL; break; }
     }
-    if (err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(110));
+    for (int ms = 0; err == ESP_OK && !*interrupted && ms < 110; ms += 10) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+        *interrupted = take_interrupt();
+    }
     esp_err_t mute = gpio_set_level(amp_enable_n, 1);
     return err == ESP_OK ? mute : err;
 }
@@ -281,42 +292,113 @@ esp_err_t voice_play_video(FILE *pcm16, const atomic_bool *stop)
     return err == ESP_OK ? mute : err;
 }
 
+enum { SONG_FRAMES = 1024, SONG_BLOCKS = 16 };
+typedef struct { uint16_t count; int16_t mono[SONG_FRAMES]; } song_block_t;
+typedef struct {
+    drflac *decoder;
+    QueueHandle_t blocks;
+    SemaphoreHandle_t primed, done;
+    atomic_bool quit;
+    int16_t *stereo;
+    song_block_t input;
+} song_reader_t;
+
+static void decode_song(void *arg)
+{
+    song_reader_t *r = arg;
+    drflac *song = r->decoder;
+    unsigned queued = 0;
+    float bass = 0.0f;
+    while (!atomic_load(&r->quit)) {
+        int16_t *pcm = song->channels == 1 ? r->input.mono : r->stereo;
+        r->input.count = drflac_read_pcm_frames_s16(song, SONG_FRAMES, pcm);
+        // Roll off sub-bass at 80 Hz to reduce excursion of the small on-board
+        // speaker. Compress only peaks above -2 dBFS, leaving quiet music intact.
+        for (unsigned i = 0; i < r->input.count; ++i) {
+            int mono = song->channels == 1 ? pcm[i] : ((int)pcm[2*i] + pcm[2*i+1]) / 2;
+            bass += 0.01133f * (mono - bass);
+            float filtered = mono - bass;
+            float peak = fabsf(filtered);
+            if (peak > 26000.0f)
+                filtered = copysignf(fminf(32000.0f, 26000.0f + (peak - 26000.0f) * 0.5f), filtered);
+            r->input.mono[i] = (int16_t)filtered;
+        }
+        while (!atomic_load(&r->quit) && xQueueSend(r->blocks, &r->input, pdMS_TO_TICKS(20)) != pdTRUE) {}
+        if (++queued == SONG_BLOCKS / 2 || !r->input.count) xSemaphoreGive(r->primed);
+        if (!r->input.count) break;
+    }
+    xSemaphoreGive(r->done);
+    vTaskDeleteWithCaps(NULL);
+}
+
 esp_err_t voice_play_song(int track, const atomic_bool *stop, uint64_t *position)
 {
     if (track < 0 || track >= MUSIC_COUNT) return ESP_ERR_INVALID_ARG;
     drflac *song = drflac_open_file(music_tracks[track].path, NULL);
     if (!song) return ESP_ERR_NOT_FOUND;
-    enum { FRAMES = 1024 };
     esp_err_t err = ESP_ERR_NOT_SUPPORTED;
-    int16_t *pcm = NULL;
-    if ((song->channels != 1 && song->channels != 2) || song->sampleRate != 44100) goto out;
+    song_reader_t *r = NULL;
+    song_block_t *block = NULL;
     uint64_t played = *position;
+    if ((song->channels != 1 && song->channels != 2) || song->sampleRate != 44100) goto out;
     if (played && !drflac_seek_to_pcm_frame(song, played)) { err = ESP_FAIL; goto out; }
-    pcm = malloc(FRAMES * song->channels * sizeof(*pcm));
-    if (!pcm) { err = ESP_ERR_NO_MEM; goto out; }
+    const uint32_t caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    err = ESP_ERR_NO_MEM;
+    r = heap_caps_calloc(1, sizeof(*r), caps);
+    if (!r) goto out;
+    r->decoder = song;
+    r->blocks = xQueueCreateWithCaps(SONG_BLOCKS, sizeof(song_block_t), caps);
+    r->primed = xSemaphoreCreateBinary();
+    r->done = xSemaphoreCreateBinary();
+    r->stereo = heap_caps_malloc(SONG_FRAMES * 2 * sizeof(int16_t), caps);
+    block = heap_caps_malloc(sizeof(*block), caps);
+    if (!r->blocks || !r->primed || !r->done || !block || !r->stereo ||
+        xTaskCreatePinnedToCoreWithCaps(decode_song, "flac_read", 8192, r, 4, NULL, 1, caps) != pdPASS) goto out;
+    xSemaphoreTake(r->primed, portMAX_DELAY);
     err = change_rate(song->sampleRate);
+    int16_t silence[240] = {0}, last = 0;
+    if (err == ESP_OK) err = esp_codec_dev_write(codec, silence, sizeof(silence));
     if (err == ESP_OK) err = gpio_set_level(amp_enable_n, 0);
-
+    unsigned fade = 0, long_waits = 0;
+    int64_t max_wait = 0;
     while (err == ESP_OK && !atomic_load(stop)) {
-        size_t n = drflac_read_pcm_frames_s16(song, FRAMES, pcm);
-        if (!n) {
+        int64_t start = esp_timer_get_time();
+        xQueueReceive(r->blocks, block, portMAX_DELAY);
+        int64_t wait = esp_timer_get_time() - start;
+        if (wait > max_wait) max_wait = wait;
+        if (wait > DMA_BUFFERS * DMA_FRAMES * 1000000LL / 44100) ++long_waits;
+        if (!block->count) {
             if (!played || (song->totalPCMFrameCount && played != song->totalPCMFrameCount)) err = ESP_FAIL;
             break;
         }
-        if (song->channels == 2) {
-            for (size_t i = 0; i < n; ++i) pcm[i] = ((int)pcm[2*i] + pcm[2*i + 1]) / 2;
-        }
-        err = esp_codec_dev_write(codec, pcm, n * sizeof(*pcm));
-        if (err == ESP_OK) played += n;
+        for (unsigned i = 0; i < block->count && fade < 240; ++i)
+            block->mono[i] = (int)block->mono[i] * ++fade / 240;
+        last = block->mono[block->count-1];
+        err = esp_codec_dev_write(codec, block->mono, block->count * sizeof(int16_t));
+        if (err == ESP_OK) played += block->count;
     }
-    *position = played;
-    if (!atomic_load(stop) && err == ESP_OK) vTaskDelay(pdMS_TO_TICKS(110));
+    atomic_store(&r->quit, true);
+    if (err == ESP_OK) {
+        for (unsigned i = 0; i < 240; ++i) silence[i] = (int)last * (239-(int)i) / 240;
+        err = esp_codec_dev_write(codec, silence, sizeof(silence));
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
     esp_err_t mute = gpio_set_level(amp_enable_n, 1);
     esp_err_t restore = change_rate(VOICE_SAMPLE_RATE);
+    xSemaphoreTake(r->done, portMAX_DELAY);
+    *position = played;
     if (err == ESP_OK) err = mute != ESP_OK ? mute : restore;
-    ESP_LOGI(TAG, "Local FLAC: %llu frames, voice format restore %d", (unsigned long long)played, (int)restore);
+    ESP_LOGI(TAG, "Local FLAC: %llu frames, max PCM wait %lld us, long waits %u, voice format restore %d",
+             (unsigned long long)played, (long long)max_wait, long_waits, (int)restore);
 out:
-    free(pcm);
+    if (r) {
+        if (r->blocks) vQueueDeleteWithCaps(r->blocks);
+        if (r->done) vSemaphoreDelete(r->done);
+        if (r->primed) vSemaphoreDelete(r->primed);
+        free(r->stereo);
+        free(r);
+    }
+    free(block);
     drflac_close(song);
     return err;
 }

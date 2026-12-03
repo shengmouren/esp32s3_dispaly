@@ -1,4 +1,5 @@
 #include "wake_word.h"
+#include "reply_echo.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -15,7 +16,9 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 
-static atomic_bool ready, failed, pending, paused;
+static atomic_bool ready, failed, pending, paused, reply_mode;
+
+void wake_word_reply_mode(bool enabled) { atomic_store(&reply_mode, enabled); }
 static atomic_uint generation;
 
 enum { QUEUE_FRAMES = 48, HISTORY_FRAMES = 16 };
@@ -114,6 +117,7 @@ static void capture_audio(void *arg)
             continue;
         }
         if (atomic_load(&paused) || atomic_load(&generation) != epoch) continue;
+        reply_echo_filter(f->pcm, stream.chunk);
         // Never block the I2S reader on inference. Sequence numbers expose a full queue.
         xQueueSend(stream.queue, f, 0);
     }
@@ -125,7 +129,7 @@ static bool detect(const esp_mn_iface_t *mn, model_iface_data_t *model, int16_t 
     bool hit = false;
     if (state == ESP_MN_STATE_DETECTED) {
         esp_mn_results_t *r = mn->get_results(model);
-        if (r && r->num && r->command_id[0] == 1 && !atomic_load(&paused) && atomic_load(&generation) == epoch) {
+        if (r && r->num && (r->command_id[0] == 1 || (r->command_id[0] == 2 && atomic_load(&reply_mode))) && !atomic_load(&paused) && atomic_load(&generation) == epoch) {
             atomic_store(&pending, true);
             ESP_LOGI("wake", "Wake phrase detected (%.2f)", (double)r->prob[0]);
             hit = true;
@@ -141,7 +145,7 @@ static void listen(void *arg)
     srmodel_list_t *models = esp_srmodel_init("model");
     char *name = models ? esp_srmodel_filter(models, ESP_MN_PREFIX, ESP_MN_CHINESE) : NULL;
     const esp_mn_iface_t *mn = name ? esp_mn_handle_from_name(name) : NULL;
-    model_iface_data_t *model = mn ? mn->create(name, 6000) : NULL;
+    model_iface_data_t *model = mn ? mn->create(name, 3000) : NULL;
     int chunk = model ? mn->get_samp_chunksize(model) : 0;
     bool commands = false;
     int16_t *history = NULL;
@@ -156,8 +160,8 @@ static void listen(void *arg)
     gate.vad = vad_create(VAD_MODE_1);
     commands = esp_mn_commands_alloc(mn, model) == ESP_OK;
     if (!stream.capture || !stream.input || !stream.queue || !history || !gate.vad || !commands ||
-        esp_mn_commands_add(1, "da fei yu") != ESP_OK || esp_mn_commands_update()) goto error;
-    if (xTaskCreatePinnedToCore(capture_audio, "wake_mic", 4096, NULL, 6, NULL, 1) != pdPASS) goto error;
+        esp_mn_commands_add(1, "da fei yu") != ESP_OK || esp_mn_commands_add(2, "deng yi xia") != ESP_OK || esp_mn_commands_update()) goto error;
+    if (xTaskCreatePinnedToCoreWithCaps(capture_audio, "wake_mic", 8192, NULL, 6, NULL, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) goto error;
     atomic_store(&ready, true);
     ESP_LOGI("wake", "Offline phrase ready (%s, %d samples)", name, chunk);
 

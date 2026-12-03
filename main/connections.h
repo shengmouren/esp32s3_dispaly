@@ -1,5 +1,6 @@
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 typedef enum { RADIO_WIFI, RADIO_BLE } radio_t;
@@ -19,6 +20,7 @@ typedef struct {
     net_phase_t phase;
     unsigned revision;
     bool plug_session, plug_controls;
+    bool yueta_session, yueta_ready, yueta_busy;
     char status[96];
     int count;
     net_peer_t peers[NET_LIMIT];
@@ -30,6 +32,7 @@ void net_scan(radio_t radio);
 void net_connect(radio_t radio, const net_peer_t *peer, const char *password);
 void net_disconnect(radio_t radio);
 void net_inspect_ble_services(void);
+void net_yueta_power(bool on, char *result, size_t size);
 void net_plug_control(int action);
 bool wifi_personal(const net_peer_t *peer);
 void net_wifi_editing(bool editing);

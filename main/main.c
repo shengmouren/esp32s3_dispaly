@@ -4,6 +4,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "board.h"
+#include "battery.h"
 #include "device_settings.h"
 #include "file_manager.h"
 #include "wake_word.h"
@@ -241,7 +242,7 @@ static void make_home(lv_obj_t *logo)
     ui_surface(screen, false);
     lv_obj_t *brand = home_label(screen, "ZAFT", 14, 10, 64);
     lv_obj_set_style_text_font(brand, &lv_font_montserrat_22, 0);
-    home_label(screen, "控制台", 82, 14, 83);
+    battery_icon(screen, 80, 14);
     card_status = home_label(screen, "", 149, 14, 184);
     lv_obj_set_style_text_align(card_status, LV_TEXT_ALIGN_RIGHT, 0);
     lv_obj_set_style_text_color(card_status, lv_color_hex(UI_MUTED), 0);
@@ -300,6 +301,7 @@ static unsigned peak_permille(const int16_t *clip)
 void app_main(void)
 {
     device_settings_load();
+    battery_init();
     i2c_master_bus_handle_t bus;
     if (board_start(&bus) != ESP_OK) {
         ESP_LOGE(TAG, "Display/touch initialization failed");

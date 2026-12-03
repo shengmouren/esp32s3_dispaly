@@ -1,9 +1,11 @@
 #include "talk.h"
+#include "battery.h"
 #include "ui_style.h"
 #include "device_settings.h"
 #include "file_manager.h"
 #include "idle_movie.h"
 #include "wake_word.h"
+#include "reply_echo.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,7 +27,7 @@
 #include "freertos/task.h"
 
 enum { RECORD_LIMIT = 15 * VOICE_SAMPLE_RATE };
-typedef enum { IDLE, RECORDING, BUSY, PLAYING } state_t;
+typedef enum { IDLE, RECORDING, BUSY, PLAYING, REPLY } state_t;
 // Widgets and state are accessed under the LVGL lock. The audio task owns the buffers.
 static lv_obj_t *page, *back, *wifi, *talk, *status, *conversation, *dialog_text;
 static lv_obj_t *music, *prev, *next, *voice_command;
@@ -36,7 +38,15 @@ typedef enum { CONTINUE_MUSIC, STOP_MUSIC, ASK_MUSIC } music_exit_t;
 static music_exit_t music_exit;
 static atomic_bool interrupt_song;
 static state_t state;
-static atomic_bool stop, cancel;
+static atomic_bool stop, cancel, repeat_requested;
+static bool interrupt_reply(void)
+{
+    if (reply_echo_speech()) {
+        wake_word_pause(true);
+        atomic_store(&repeat_requested, true);
+    } else if (wake_word_take()) atomic_store(&repeat_requested, true);
+    return atomic_load(&repeat_requested);
+}
 static char *previous_question, *previous_answer;
 extern const uint8_t _binary_voice_font_bin_start[], _binary_voice_font_bin_end[];
 
@@ -67,10 +77,10 @@ static void set_state(state_t s, const char *text)
 {
     state = s;
     lv_label_set_text(status, text);
-    caption(talk, s == RECORDING ? "发送" : s == PLAYING ? "停止播放" : "开始说话");
+    caption(talk, s == RECORDING ? "发送" : s == PLAYING ? "停止播放" : s == REPLY ? "打断并说话" : "开始说话");
     caption(back, s == RECORDING ? "取消" : "返回");
     lv_obj_set_state(talk, LV_STATE_DISABLED, s == BUSY);
-    lv_obj_set_state(back, LV_STATE_DISABLED, s == BUSY || s == PLAYING);
+    lv_obj_set_state(back, LV_STATE_DISABLED, s == BUSY || s == PLAYING || s == REPLY);
     lv_obj_set_state(wifi, LV_STATE_DISABLED, s != IDLE);
     bool playing = s == PLAYING;
     lv_obj_set_hidden(music, playing);
@@ -194,7 +204,7 @@ static void run_levels(const device_tools_t *device, char *out, size_t size)
     if (job.done) vSemaphoreDelete(job.done);
 }
 
-static int ask_once(char *message, size_t size, char **video)
+static int ask_once(char *message, size_t size, char **video, bool *interrupted)
 {
     deepseek_t ds = {.music_command = MUSIC_NO_COMMAND};
     char *question = NULL, *answer = NULL;
@@ -228,11 +238,12 @@ static int ask_once(char *message, size_t size, char **video)
     progress("DeepSeek 正在回答", question, NULL);
     answer = deepseek_answer(&ds, question, previous_question, previous_answer, music_available(), current_track);
     if (!answer) goto finish;
-    if (ds.device.levels_requested || ds.device.video_requested) {
+    if (ds.device.levels_requested || ds.device.video_requested || ds.device.power_requested) {
         free(answer);
         answer = calloc(1, 1024);
         if (!answer) { result = "处理设备指令时内存不足"; goto finish; }
-        if (ds.device.levels_requested) run_levels(&ds.device, answer, 1024);
+        if (ds.device.power_requested) net_yueta_power(ds.device.power_on, answer, 1024);
+        else if (ds.device.levels_requested) run_levels(&ds.device, answer, 1024);
         else *video = video_find(ds.device.video_title, ds.device.video_index, answer, 1024);
     }
     if (ds.weather_requested) {
@@ -261,9 +272,40 @@ static int ask_once(char *message, size_t size, char **video)
     if (ds.music_command != MUSIC_NO_COMMAND) { result = "已收到音乐指令"; goto finish; }
     reply = storage_create_reply(reply_path);
     if (!reply) { result = "无法写入语音缓存，请检查 TF 卡"; goto finish; }
-    if (!deepseek_speak(&ds, previous_answer, reply)) goto finish;
-    progress("正在播放回答", NULL, NULL);
-    if (voice_play_reply(reply) != ESP_OK) { result = "喇叭播放失败"; goto finish; }
+    // Do not let a spoken explanation of the interrupt words interrupt itself.
+    char *spoken = NULL;
+    if (strstr(previous_answer, "大肥鱼") || strstr(previous_answer, "等一下")) {
+        spoken = strdup(previous_answer);
+        if (!spoken) { result = "语音合成内存不足"; goto finish; }
+        for (char *p = spoken; (p = strstr(p, "大肥鱼")); p += strlen("唤醒词"))
+            memcpy(p, "唤醒词", strlen("唤醒词"));
+        for (char *p = spoken; (p = strstr(p, "等一下")); p += strlen("请稍候"))
+            memcpy(p, "请稍候", strlen("请稍候"));
+    }
+    atomic_store(&repeat_requested, false);
+    wake_word_reply_mode(true);
+    wake_word_pause(false);
+    lvgl_port_lock(0);
+    set_state(REPLY, "正在合成，喊大肥鱼或点按可打断");
+    lvgl_port_unlock();
+    ds.interrupt_requested = interrupt_reply;
+    bool synthesized = deepseek_speak(&ds, spoken ? spoken : previous_answer, reply);
+    free(spoken);
+    esp_err_t play_err = ESP_OK;
+    *interrupted = interrupt_reply();
+    if (synthesized && !*interrupted) {
+        reply_echo_start();
+        lvgl_port_lock(0);
+        set_state(REPLY, "正在朗读，直接说下一句或喊「大肥鱼」可打断");
+        lvgl_port_unlock();
+        play_err = voice_play_reply(reply, interrupt_reply, interrupted);
+        reply_echo_stop();
+    }
+    wake_word_pause(true);
+    wake_word_reply_mode(false);
+    if (*interrupted) { result = "正在听"; goto finish; }
+    if (!synthesized) goto finish;
+    if (play_err != ESP_OK) { result = "喇叭播放失败"; goto finish; }
     result = "播放完成，可以继续提问";
 finish:
     if (reply) { fclose(reply); unlink(reply_path); }
@@ -300,7 +342,19 @@ static void audio_worker(void *arg)
             begin_recording();
             lvgl_port_unlock();
         }
-        int command = ask_once(result, sizeof(result), &video);
+        int command;
+        bool interrupted;
+        do {
+            interrupted = false;
+            command = ask_once(result, sizeof(result), &video, &interrupted);
+            if (interrupted) {
+                ESP_LOGI("talk", "Reply interrupted; starting next recording");
+                lvgl_port_lock(0);
+                lv_display_trigger_activity(NULL);
+                begin_recording();
+                lvgl_port_unlock();
+            }
+        } while (interrupted);
         if (video) break;
         if (command == MUSIC_STOP) { strlcpy(result, "已停止播放", sizeof(result)); break; }
         if (command == MUSIC_NO_COMMAND) {
@@ -313,6 +367,7 @@ static void audio_worker(void *arg)
             if (track < 0) { strlcpy(result, "卡上没有可播放的歌曲", sizeof(result)); break; }
         }
     }
+    reply_echo_prefix(NULL, 0); // Discard pending speech if the next recording could not start.
     ESP_LOGI("talk", "%s", result);
     lvgl_port_lock(0);
     set_state(IDLE, result);
@@ -340,6 +395,10 @@ static void start_worker(int track)
 
 static void tap(lv_event_t *e)
 {
+    if (state == REPLY) {
+        atomic_store(&repeat_requested, true);
+        return;
+    }
     if (state == PLAYING) {
         music_exit = STOP_MUSIC;
         atomic_store(&interrupt_song, true);
@@ -416,7 +475,8 @@ void talk_open(lv_event_t *event)
     wifi = button("Wi-Fi", 390, 8, 80, open_wifi);
     button("音量", 301, 8, 78, device_settings_open);
     lv_obj_t *title = lv_label_create(page);
-    lv_label_set_text(title, "DeepSeek 语音对话");
+    lv_label_set_text(title, "DeepSeek 对话");
+    battery_icon(page, 230, 22);
     lv_obj_set_pos(title, 99, 20);
     conversation = lv_obj_create(page);
     ui_surface(conversation, true);

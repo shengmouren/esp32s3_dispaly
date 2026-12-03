@@ -1,4 +1,5 @@
 #include "connections.h"
+#include "yueta.h"
 #include "net_history.h"
 #include "tdq5/tdq5.h"
 #if __has_include("tdq5/local_address.h")
@@ -49,6 +50,10 @@ static TickType_t connected_at;
 static bool selected_tdq5;
 static bool selected_own;
 static unsigned link_id;
+static SemaphoreHandle_t power_lock;
+static int desired_power = -1;
+static bool power_confirmed, power_discovery_done;
+static uint16_t power_attribute;
 static tdq5_channel_t plug_channels[TDQ5_CHANNEL_COUNT];
 static int previous_channel;
 static bool inspecting_services;
@@ -321,7 +326,7 @@ void net_inspect_ble_services(void)
     xSemaphoreTake(lock, portMAX_DELAY);
     uint16_t handle = conn_handle;
     if (views[RADIO_BLE].phase != NET_UP || handle == BLE_HS_CONN_HANDLE_NONE || inspecting_services ||
-        views[RADIO_BLE].plug_session) {
+        (views[RADIO_BLE].plug_session || views[RADIO_BLE].yueta_session)) {
         xSemaphoreGive(lock);
         return;
     }
@@ -343,6 +348,7 @@ void net_inspect_ble_services(void)
 static int gap_event(struct ble_gap_event *event, void *arg)
 {
     if (event->type == BLE_GAP_EVENT_NOTIFY_RX) {
+        yueta_notify(event);
         tdq5_notify(event);
         return 0;
     }
@@ -352,6 +358,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     }
     uint16_t cancel = BLE_HS_CONN_HANDLE_NONE;
     bool inspect = false;
+    unsigned start_yueta = 0;
     char msg[96];
     xSemaphoreTake(lock, portMAX_DELAY);
     net_view_t *v = &views[RADIO_BLE];
@@ -384,6 +391,12 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                     strlcat(msg, " (save failed)", sizeof(msg));
                 set_locked(RADIO_BLE, NET_UP, msg);
                 inspect = selected_tdq5;
+                if (yueta_matches(joining[RADIO_BLE].name)) {
+                    power_discovery_done = false;
+                    start_yueta = link_id;
+                    v->yueta_session = true;
+                    set_locked(RADIO_BLE, NET_UP, "正在连接粤塔开关…");
+                }
             }
         } else {
             snprintf(msg, sizeof(msg), "连接结束（%d）", event->connect.status);
@@ -401,6 +414,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                  hci ? "HCI" : "NimBLE", hci ? reason - BLE_HS_ERR_HCI_BASE : reason);
         ESP_LOGI(TAG, "%s; local request=%d", msg, v->phase == NET_LEAVE);
         conn_handle = BLE_HS_CONN_HANDLE_NONE;
+        yueta_end();
+        v->yueta_session = v->yueta_ready = v->yueta_busy = false;
+        power_attribute = 0;
         tdq5_end();
         v->plug_session = v->plug_controls = false;
         inspecting_services = false;
@@ -410,6 +426,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     default: break;
     }
     xSemaphoreGive(lock);
+    if (start_yueta) yueta_start(start_yueta, event->connect.conn_handle);
     if (inspect) net_inspect_ble_services();
     if (cancel != BLE_HS_CONN_HANDLE_NONE) ble_gap_terminate(cancel, BLE_ERR_REM_USER_CONN_TERM);
     return 0;
@@ -427,6 +444,9 @@ static void ble_reset(int reason)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
     conn_handle = BLE_HS_CONN_HANDLE_NONE;
+    yueta_end();
+    views[RADIO_BLE].yueta_session = views[RADIO_BLE].yueta_ready = views[RADIO_BLE].yueta_busy = false;
+    power_attribute = 0;
     tdq5_end();
     views[RADIO_BLE].plug_session = views[RADIO_BLE].plug_controls = false;
     inspecting_services = false;
@@ -495,6 +515,7 @@ void connections_start(void)
         return;
     }
     history_open();
+    power_lock = xSemaphoreCreateMutex();
     esp_err_t err = wifi_start();
     set_state(RADIO_WIFI, err ? NET_OFF : NET_IDLE, err ? esp_err_to_name(err) : "可扫描附近设备");
     if (!err) {
@@ -693,4 +714,106 @@ void net_plug_control(int action)
         set_locked(RADIO_BLE, NET_UP, action == TDQ5_READ ? "正在读取 USB 开关…" : "正在切换 USB 开关…");
     }
     xSemaphoreGive(lock);
+}
+
+void net_yueta_ready(unsigned id, uint16_t value)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *v = &views[RADIO_BLE];
+    if (v->phase == NET_UP && v->yueta_session && link_id == id) {
+        power_discovery_done = true;
+        power_attribute = value;
+        v->yueta_ready = value != 0;
+        set_locked(RADIO_BLE, NET_UP, value ? "粤塔 USB 开关已连接" : "粤塔通知订阅失败，请重新连接");
+    }
+    xSemaphoreGive(lock);
+}
+
+void net_yueta_ack(unsigned id, bool on)
+{
+    xSemaphoreTake(lock, portMAX_DELAY);
+    net_view_t *v = &views[RADIO_BLE];
+    if (v->phase == NET_UP && v->yueta_session && link_id == id && v->yueta_busy && desired_power == (int)on) {
+        power_confirmed = true;
+        ESP_LOGI(TAG, "Yueta USB confirmed %s", on ? "ON" : "OFF");
+    }
+    xSemaphoreGive(lock);
+}
+
+// Return a stable peer identity. Only an explicitly connected or uniquely saved Yueta is eligible.
+static const char *power_target(net_peer_t *peer, bool *connect)
+{
+    net_view_t *v = &views[RADIO_BLE];
+    if (v->phase == NET_UP || v->phase == NET_JOIN) {
+        *peer = joining[RADIO_BLE];
+        return yueta_matches(peer->name) ? NULL : "蓝牙正在连接其他设备，请先断开";
+    }
+    if (v->phase != NET_IDLE) return "蓝牙正在忙，请稍后重试";
+    net_peer_t saved[NET_HISTORY_LIMIT];
+    int found = 0, n = history_list(RADIO_BLE, saved);
+    for (int i = 0; i < n; ++i) {
+        if (yueta_matches(saved[i].name)) { *peer = saved[i]; ++found; }
+    }
+    *connect = found == 1;
+    return *connect ? NULL : found ? "有多个粤塔开关，请先在蓝牙页选一个" : "请先在蓝牙页连接一次粤塔开关";
+}
+
+void net_yueta_power(bool on, char *result, size_t size)
+{
+    if (!power_lock || !xSemaphoreTake(power_lock, 0)) {
+        strlcpy(result, "蓝牙控制未就绪或正在执行，请稍后重试", size);
+        return;
+    }
+    net_view_t *v = &views[RADIO_BLE];
+    net_peer_t peer = {0};
+    bool connect = false;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const char *message = power_target(&peer, &connect);
+    xSemaphoreGive(lock);
+    if (message) goto done;
+    if (connect) net_connect(RADIO_BLE, &peer, NULL);
+    int64_t deadline = esp_timer_get_time() + 18000000;
+    unsigned id = 0;
+    xSemaphoreTake(lock, portMAX_DELAY);
+    while (!memcmp(peer.addr, joining[RADIO_BLE].addr, 6) && peer.type == joining[RADIO_BLE].type &&
+           (v->phase == NET_JOIN || (v->phase == NET_UP && v->yueta_session && !power_discovery_done)) &&
+           esp_timer_get_time() < deadline) {
+        xSemaphoreGive(lock);
+        vTaskDelay(pdMS_TO_TICKS(60));
+        xSemaphoreTake(lock, portMAX_DELAY);
+    }
+    if (v->phase != NET_UP || !v->yueta_ready || memcmp(peer.addr, joining[RADIO_BLE].addr, 6) ||
+        peer.type != joining[RADIO_BLE].type) {
+        message = v->phase == NET_UP && v->yueta_session && !v->yueta_ready ?
+                  "粤塔开关通道未就绪，请在蓝牙页重新连接" : "未连上粤塔开关，请检查供电并断开手机连接";
+    } else {
+        id = link_id;
+        v->yueta_busy = true;
+        power_confirmed = false;
+        desired_power = on;
+        set_locked(RADIO_BLE, NET_UP, "正在等待粤塔开关确认…");
+        int rc = yueta_write(conn_handle, power_attribute, on);
+        deadline = esp_timer_get_time() + 2500000;
+        while (!rc && link_id == id && v->phase == NET_UP && !power_confirmed && esp_timer_get_time() < deadline) {
+            xSemaphoreGive(lock);
+            vTaskDelay(pdMS_TO_TICKS(25));
+            xSemaphoreTake(lock, portMAX_DELAY);
+        }
+        message = power_confirmed && link_id == id && !rc ? (on ? "粤塔 USB 灯已开启" : "粤塔 USB 灯已关闭") :
+                  "粤塔开关未确认，供电状态未知";
+        if (link_id == id && v->phase == NET_UP) {
+            v->yueta_busy = false;
+            set_locked(RADIO_BLE, NET_UP, message);
+            // A late acknowledgement must never confirm a future command on this link.
+            if (!power_confirmed && !rc) {
+                v->yueta_ready = false;
+                ble_gap_terminate(conn_handle, BLE_ERR_REM_USER_CONN_TERM);
+            }
+        }
+        desired_power = -1;
+    }
+    xSemaphoreGive(lock);
+done:
+    strlcpy(result, message, size);
+    xSemaphoreGive(power_lock);
 }

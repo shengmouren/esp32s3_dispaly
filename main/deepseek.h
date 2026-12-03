@@ -10,6 +10,7 @@
 typedef struct {
     char key[VOICE_KEY_SIZE];
     char error[128];
+    bool (*interrupt_requested)(void);
     int music_command;
     bool weather_requested;
     device_tools_t device;

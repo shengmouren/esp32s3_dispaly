@@ -9,7 +9,7 @@ typedef struct {
 
 typedef struct {
     level_change_t levels[LEVEL_COUNT];
-    bool levels_requested, video_requested;
+    bool levels_requested, video_requested, power_requested, power_on;
     int video_index;
     char video_title[256];
 } device_tools_t;

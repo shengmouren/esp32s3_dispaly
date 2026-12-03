@@ -2,6 +2,9 @@
 #include "ui_style.h"
 #include "tdq5/tdq5.h"
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include <ctype.h>
 #include <limits.h>
 #include <stdio.h>
@@ -182,13 +185,27 @@ static void plug_action(lv_event_t *event)
     net_plug_control((intptr_t)lv_event_get_user_data(event));
 }
 
+static void power_worker(void *arg)
+{
+    char result[96];
+    net_yueta_power((uintptr_t)arg != 0, result, sizeof(result));
+    vTaskDeleteWithCaps(NULL);
+}
+
+static void power_tap(lv_event_t *event)
+{
+    if (xTaskCreateWithCaps(power_worker, "usb_power", 5500, lv_event_get_user_data(event),
+                            4, NULL, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS)
+        lv_label_set_text(status, "内存不足，请重试");
+}
+
 static void refresh(lv_timer_t *unused)
 {
     if (dialog) return;
     net_snapshot(radio, &view);
     if (rendered == view.revision) return;
     rendered = view.revision;
-    lv_obj_set_hidden(services_button, showing_saved || radio != RADIO_BLE || view.phase != NET_UP || view.plug_session);
+    lv_obj_set_hidden(services_button, showing_saved || radio != RADIO_BLE || view.phase != NET_UP || view.plug_session || view.yueta_session);
     lv_label_set_text(status, view.status);
     lv_obj_clean(list);
     lv_obj_scroll_to_y(list, 0, LV_ANIM_OFF);
@@ -201,7 +218,18 @@ static void refresh(lv_timer_t *unused)
     } else {
         lv_obj_add_state(action_button, LV_STATE_DISABLED);
     }
-    if (showing_saved) {
+    if (radio == RADIO_BLE && view.yueta_session && view.phase == NET_UP) {
+        for (int on = 1; on >= 0; --on) {
+            lv_obj_t *b = lv_button_create(list);
+            ui_button_style(b, on);
+            lv_obj_set_size(b, lv_pct(100), 54);
+            lv_obj_t *label = lv_label_create(b);
+            lv_label_set_text(label, on ? "开启 USB 灯" : "关闭 USB 灯");
+            lv_obj_center(label);
+            lv_obj_add_event_cb(b, power_tap, LV_EVENT_CLICKED, (void *)(intptr_t)on);
+            lv_obj_set_state(b, LV_STATE_DISABLED, !view.yueta_ready || view.yueta_busy);
+        }
+    } else if (showing_saved) {
         saved_count = net_saved(radio, saved_peers);
         lv_label_set_text(status, view.phase == NET_UP ? view.status : !saved_count ? "还没有保存的设备" : view.phase == NET_IDLE ?
                           "点选设备重新连接" : "已保存的设备");

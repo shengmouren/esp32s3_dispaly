@@ -18,8 +18,13 @@ static const char video_schema[] =
 
 bool device_tools_register(cJSON *tools)
 {
-    const char *schemas[] = {level_schema, video_schema};
-    for (unsigned i = 0; i < 2; i++) {
+    static const char power_schema[] =
+        "{\"type\":\"function\",\"function\":{\"name\":\"set_usb_power\","
+        "\"description\":\"按用户明确要求打开或关闭粤塔 USB 开关供电，或开关接在它上面的灯。\","
+        "\"parameters\":{\"type\":\"object\",\"properties\":{\"on\":{\"type\":\"boolean\"}},"
+        "\"required\":[\"on\"],\"additionalProperties\":false}}}";
+    const char *schemas[] = {level_schema, video_schema, power_schema};
+    for (unsigned i = 0; i < sizeof(schemas)/sizeof(schemas[0]); i++) {
         cJSON *tool = cJSON_Parse(schemas[i]);
         if (!tool || !cJSON_AddItemToArray(tools, tool)) { cJSON_Delete(tool); return false; }
     }
@@ -49,6 +54,11 @@ bool device_tool_parse(device_tools_t *command, const char *name, const cJSON *a
             parsed.levels[target] = (level_change_t){.present = true, .relative = delta, .amount = p->valueint};
         }
         parsed.levels_requested = true;
+    } else if (!strcmp(name, "set_usb_power")) {
+        const cJSON *p = args->child;
+        if (!p || p->next || strcmp(p->string, "on") || !cJSON_IsBool(p)) return false;
+        parsed.power_requested = true;
+        parsed.power_on = cJSON_IsTrue(p);
     } else if (!strcmp(name, "play_video")) {
         const cJSON *p = args->child;
         parsed.video_index = 1;

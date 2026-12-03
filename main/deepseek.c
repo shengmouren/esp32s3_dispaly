@@ -51,7 +51,8 @@ static bool post(deepseek_t *ds, const char *path, const char *type,
         const char *p = parts[i].data;
         for (size_t sent = 0; sent < parts[i].size;) {
             size_t len = parts[i].size - sent;
-            if (len > 4096) len = 4096;
+            const size_t chunk = !strcmp(type, "application/json") ? 1024 : 4096;
+            if (len > chunk) len = chunk;
             int written = esp_http_client_write(client, p + sent, len);
             if (written <= 0) goto out;
             sent += written;
@@ -87,6 +88,7 @@ static bool post(deepseek_t *ds, const char *path, const char *type,
         goto out;
     }
     for (;;) {
+        if (ds->interrupt_requested && ds->interrupt_requested()) goto out;
         size_t room = cap + 1 - used;
         int got = esp_http_client_read(client, (char *)body + (audio ? 0 : used), room > 4096 ? 4096 : room);
         if (got < 0) goto out;
@@ -158,7 +160,7 @@ static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, unsigned ava
     }
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, chat ? "content" : "text"));
     char *copy = has_call ? (ds->weather_requested ? strdup("正在查询天气") :
-                             ds->device.levels_requested || ds->device.video_requested ? strdup("正在执行设备指令") :
+                             ds->device.levels_requested || ds->device.video_requested || ds->device.power_requested ? strdup("正在执行设备指令") :
                              ds->music_command != MUSIC_NO_COMMAND ? strdup("已收到音乐指令") : NULL) :
                  value && *value ? strdup(value) : NULL;
     if (!copy) strlcpy(ds->error, has_call ? "指令无效，请一次说一个操作" :
@@ -190,9 +192,11 @@ static bool add_message(cJSON *array, const char *role, const char *text)
     return cJSON_AddStringToObject(message, "role", role) && cJSON_AddStringToObject(message, "content", text);
 }
 
-static bool post_json(deepseek_t *ds, const char *path, cJSON *json, uint8_t **body, FILE *audio, size_t *size)
+static bool post_json(deepseek_t *ds, const char *path, cJSON **json, uint8_t **body, FILE *audio, size_t *size)
 {
-    char *encoded = cJSON_PrintUnformatted(json);
+    char *encoded = cJSON_PrintUnformatted(*json);
+    cJSON_Delete(*json); // TLS and its DMA buffers need internal RAM during the request.
+    *json = NULL;
     if (!encoded) return false;
     part_t part = {encoded, strlen(encoded)};
     bool ok = post(ds, path, "application/json", &part, 1, body, audio, size);
@@ -242,11 +246,12 @@ char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, 
             "你是板上的语音助手。一般问题用一到三句中文口语回答。"
             "用户要求修改或查询本机亮度、音量、静音时，本轮必须调用 control_levels。"
             "“再调低五个百分点”这类追问也必须重新调用工具，传相对变化量。前一轮回答仅供理解上下文，不能用来推算当前值。"
+            "用户要求开灯、关灯或开关粤塔 USB 供电时调用 set_usb_power，明确说百将或米家设备时不要调用它。"
             "要求播放本地视频必须调用 play_video。每轮至多调用一个工具。由板子实际执行并反馈结果，你不能用文字代替工具或声称操作已完成。") &&
         add_message(messages, "system", available ? catalog : "当前本地曲库不可用，请检查存储卡。") &&
         (!last_q || !last_a || (add_message(messages, "user", last_q) && add_message(messages, "assistant", last_a))) &&
         add_message(messages, "user", question)) {
-        post_json(ds, "/chat/completions", request, &body, NULL, &size);
+        post_json(ds, "/chat/completions", &request, &body, NULL, &size);
     }
     cJSON_Delete(request);
     return extract_text(ds, body, true, available);
@@ -259,7 +264,7 @@ bool deepseek_speak(deepseek_t *ds, const char *answer, FILE *dest)
     strlcpy(ds->error, "语音合成内存不足", sizeof(ds->error));
     bool ok = request && cJSON_AddStringToObject(request, "text", answer) &&
               cJSON_AddStringToObject(request, "format", "pcm") &&
-              post_json(ds, "/v1/tools/tts", request, NULL, dest, &bytes);
+              post_json(ds, "/v1/tools/tts", &request, NULL, dest, &bytes);
     cJSON_Delete(request);
     if (!ok) return false;
     if (bytes < 6 || bytes % 2 || fflush(dest) || fseek(dest, 0, SEEK_SET)) {
