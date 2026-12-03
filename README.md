@@ -15,7 +15,7 @@
 
 ## 硬件
 
-这块板子的横屏外壳可用 FDM 打印。下载[外壳打印包](hardware/enclosure/ES3C35P-print-kit.zip)，内含前框和后盖 STL、OpenSCAD 源文件、预览和[装配说明](hardware/enclosure/README.md)。
+这块板子的横屏外壳可用 FDM 打印。下载[加深外壳打印包](hardware/enclosure/ES3C35P-print-kit.zip)，内含前框、加深 20 mm 的后盖、两根按键推杆、OpenSCAD 源文件、预览和[装配说明](hardware/enclosure/README.md)。已有初版前框时可直接复用。
 
 目标板为 **LCDwiki ES3C35P / ES3C35P-NS**。商品截图的 N16R8、3.5 英寸 ST77922、320×480 QSPI 屏和触摸区域尺寸与该系列厂商资料吻合。两款套装的区别是是否附带喇叭。请对照厂商实物图或板背丝印确认版本。
 
