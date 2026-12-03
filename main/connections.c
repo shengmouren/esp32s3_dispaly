@@ -55,7 +55,7 @@ static bool inspecting_services;
 enum { TDQ5_PID = 38622, MI_SERVICE = 0xfe95, MESH_PROV = 0x1827, MESH_PROXY = 0x1828 };
 static bool has_mi_service, has_proxy, has_provisioning;
 static uint16_t mi_start, mi_end;
-static unsigned mi_characteristics;
+static unsigned mi_characteristics, public_services;
 static bool is_own_plug(uint8_t type, const uint8_t address[6])
 {
 #ifdef TDQ5_OWN_ADDRESS_LE
@@ -279,10 +279,9 @@ static int plug_service(uint16_t handle, const struct ble_gatt_error *error,
     if (conn_handle == handle && views[RADIO_BLE].phase == NET_UP && inspecting_services) {
         if (!error->status && service) {
             uint16_t uuid = ble_uuid_u16(&service->uuid.u);
-            if (selected_tdq5) {
-                char id[BLE_UUID_STR_LEN];
-                ESP_LOGI(TAG, "TDQ5 public service %s", ble_uuid_to_str(&service->uuid.u, id));
-            }
+            char id[BLE_UUID_STR_LEN];
+            ++public_services;
+            ESP_LOGI(TAG, "Public GATT service %s", ble_uuid_to_str(&service->uuid.u, id));
             has_mi_service |= uuid == MI_SERVICE;
             if (selected_tdq5 && uuid == MI_SERVICE) {
                 mi_start = service->start_handle;
@@ -294,10 +293,12 @@ static int plug_service(uint16_t handle, const struct ble_gatt_error *error,
             ESP_LOGI(TAG, "Selected BLE peer: Mi=%d proxy=%d provisioning=%d", has_mi_service, has_proxy, has_provisioning);
             start = mi_start;
             end = mi_end;
+            char summary[64];
+            snprintf(summary, sizeof(summary), "已连接，发现 %u 个 GATT 服务", public_services);
             const char *info = start ? "Reading FE95 characteristics..." :
                                has_mi_service ? "Mi service present" :
                                has_proxy ? "Mesh proxy present; authorized network needed" :
-                               has_provisioning ? "Mesh provisioning service present" : "No known control service found";
+                               has_provisioning ? "Mesh provisioning service present" : summary;
             set_locked(RADIO_BLE, NET_UP, info);
         } else {
             set_locked(RADIO_BLE, NET_UP, "已连接，服务查询失败");
@@ -327,7 +328,7 @@ void net_inspect_ble_services(void)
     inspecting_services = true;
     has_mi_service = has_proxy = has_provisioning = false;
     mi_start = mi_end = 0;
-    mi_characteristics = 0;
+    mi_characteristics = public_services = 0;
     previous_channel = -1;
     memset(plug_channels, 0, sizeof(plug_channels));
     set_locked(RADIO_BLE, NET_UP, "正在查询蓝牙服务…");
