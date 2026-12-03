@@ -1,4 +1,5 @@
 #include "device_settings.h"
+#include <stdio.h>
 #include <string.h>
 #include "board.h"
 #include "ui_style.h"
@@ -7,7 +8,6 @@
 #include "nvs.h"
 #include "nvs_flash.h"
 
-enum { LIGHT, SOUND, LEVEL_COUNT };
 static const char *const keys[] = {"brightness", "volume"};
 static uint8_t value[] = {100, 79}, saved[LEVEL_COUNT];
 static lv_obj_t *page, *sliders[LEVEL_COUNT], *labels[LEVEL_COUNT], *feedback;
@@ -30,9 +30,9 @@ void device_settings_load(void)
     ESP_LOGI("levels", "Brightness %u%%, speaker %u%%", value[LIGHT], value[SOUND]);
 }
 
-static void save(void)
+static bool save(void)
 {
-    if (!memcmp(value, saved, sizeof(saved))) return;
+    if (!memcmp(value, saved, sizeof(saved))) return true;
     nvs_handle_t h;
     esp_err_t err = nvs_open("device_levels", NVS_READWRITE, &h);
     if (err == ESP_OK) {
@@ -42,20 +42,34 @@ static void save(void)
         nvs_close(h);
     }
     if (err == ESP_OK) memcpy(saved, value, sizeof(saved));
-    lv_label_set_text(feedback, err == ESP_OK ? "已保存" : "已应用，保存失败");
+    if (page) lv_label_set_text(feedback, err == ESP_OK ? "已保存" : "已应用，保存失败");
+    return err == ESP_OK;
 }
 
-static void apply(int i, int n)
+static bool apply(int i, int n)
 {
+    esp_err_t err = ESP_OK;
     if (n < (i == LIGHT ? BRIGHTNESS_MIN : 0)) n = i == LIGHT ? BRIGHTNESS_MIN : 0;
     if (n > 100) n = 100;
     if (n != value[i]) {
-        esp_err_t err = i == LIGHT ? board_set_brightness(n) : voice_set_volume(n);
+        err = i == LIGHT ? board_set_brightness(n) : voice_set_volume(n);
         if (err == ESP_OK) value[i] = n;
-        lv_label_set_text(feedback, err == ESP_OK ? "" : "调节失败");
+        if (page) lv_label_set_text(feedback, err == ESP_OK ? "" : "调节失败");
     }
-    lv_slider_set_value(sliders[i], value[i], LV_ANIM_OFF);
-    lv_label_set_text_fmt(labels[i], "%u%%", value[i]);
+    if (page) {
+        lv_slider_set_value(sliders[i], value[i], LV_ANIM_OFF);
+        lv_label_set_text_fmt(labels[i], "%u%%", value[i]);
+    }
+    return err == ESP_OK;
+}
+
+void device_level_command(device_level_t level, bool relative, int amount, char *report, size_t size)
+{
+    const char *name = level == LIGHT ? "亮度" : "音量";
+    if (!apply(level, relative ? value[level] + amount : amount))
+        snprintf(report, size, "%s调节失败，当前为 %u%%", name, value[level]);
+    else
+        snprintf(report, size, "%s为 %u%%%s", name, value[level], save() ? "" : "，重启后可能无法保留");
 }
 
 static void slider_event(lv_event_t *e)

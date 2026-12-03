@@ -2,6 +2,7 @@
 #include "voice_key.h"
 #include "music.h"
 #include "weather.h"
+#include "device_tools.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -11,6 +12,7 @@ typedef struct {
     char error[128];
     int music_command;
     bool weather_requested;
+    device_tools_t device;
     char weather_city[WEATHER_CITY_BYTES];
 } deepseek_t;
 

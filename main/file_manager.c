@@ -34,6 +34,57 @@ static bool video_file(const FILINFO *f)
         (!strcasecmp(ext, ".mjp") || !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg"));
 }
 
+char *video_find(const char *title, int index, char *message, size_t size)
+{
+    const char *root = storage_root();
+    char folder[20];
+    FF_DIR dir;
+    if (!root) { snprintf(message, size, "TF 卡未挂载"); return NULL; }
+    snprintf(folder, sizeof(folder), "%svideo", root);
+    FRESULT err = f_opendir(&dir, folder);
+    if (err != FR_OK) { snprintf(message, size, "无法打开 TF 卡的 video 目录"); return NULL; }
+    FILINFO file;
+    char selected[sizeof(file.fname)] = "";
+    int best = 0, rank_matches = 0, number = 0;
+    size_t len = strlen(title);
+    while ((err = f_readdir(&dir, &file)) == FR_OK && file.fname[0]) {
+        if (!video_file(&file)) continue;
+        ++number;
+        if (!len) {
+            if (number != index) continue;
+            strlcpy(selected, file.fname, sizeof(selected));
+            break;
+        }
+        if (!strcasecmp(file.fname, title)) {
+            strlcpy(selected, file.fname, sizeof(selected));
+            rank_matches = 1;
+            break;
+        }
+        const char *ext = strrchr(file.fname, '.');
+        int rank = 0;
+        if ((size_t)(ext - file.fname) == len && !strncasecmp(file.fname, title, len)) rank = 2;
+        else for (const char *p = file.fname; p < ext; ++p) {
+            if ((size_t)(ext - p) < len) break;
+            if (!strncasecmp(p, title, len)) { rank = 1; break; }
+        }
+        if (rank && rank >= best) {
+            if (rank > best) rank_matches = 0;
+            ++rank_matches;
+            best = rank;
+            strlcpy(selected, file.fname, sizeof(selected));
+        }
+    }
+    f_closedir(&dir);
+    char *path = NULL;
+    if (err != FR_OK) snprintf(message, size, "视频目录读取失败");
+    else if (!number) snprintf(message, size, "TF 卡的 video 目录没有可播放的视频");
+    else if (rank_matches > 1) snprintf(message, size, "有多个视频符合，请说更完整的片名或序号");
+    else if (!*selected) snprintf(message, size, "没有找到这个视频，卡上有 %d 个视频", number);
+    else if (asprintf(&path, "/sdcard/video/%s", selected) < 0) { path = NULL; snprintf(message, size, "视频路径内存不足"); }
+    else snprintf(message, size, "已选中 %s", selected);
+    return path;
+}
+
 static void video_status(const char *message)
 {
     if (fs && fs->videos) lv_label_set_text(fs->path_label, message);

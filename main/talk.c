@@ -1,6 +1,8 @@
 #include "talk.h"
 #include "ui_style.h"
 #include "device_settings.h"
+#include "file_manager.h"
+#include "idle_movie.h"
 #include "wake_word.h"
 #include <stdatomic.h>
 #include <stdio.h>
@@ -19,6 +21,7 @@
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 
 enum { RECORD_LIMIT = 15 * VOICE_SAMPLE_RATE };
@@ -154,7 +157,44 @@ static void progress(const char *message, const char *question, const char *answ
     lvgl_port_unlock();
 }
 
-static int ask_once(char *message, size_t size)
+typedef struct {
+    const device_tools_t *device;
+    char *out;
+    size_t size;
+    SemaphoreHandle_t done;
+} level_job_t;
+
+// NVS writes must run on the internal-RAM LVGL task stack, as for touch changes.
+static void apply_levels(void *arg)
+{
+    level_job_t *job = arg;
+    char *out = job->out;
+    size_t size = job->size;
+    size_t used = 0;
+    for (int i = 0; i < LEVEL_COUNT; ++i) {
+        const level_change_t *change = &job->device->levels[i];
+        if (!change->present) continue;
+        if (used) strlcat(out, "，", size);
+        used = strlen(out);
+        device_level_command(i, change->relative, change->amount, out + used, size - used);
+        used = strlen(out);
+    }
+    if (!used) snprintf(out, size, "当前亮度 %u%%，音量 %u%%", device_brightness(), device_volume());
+    xSemaphoreGive(job->done);
+}
+
+static void run_levels(const device_tools_t *device, char *out, size_t size)
+{
+    level_job_t job = {.device = device, .out = out, .size = size, .done = xSemaphoreCreateBinary()};
+    lvgl_port_lock(0);
+    bool queued = job.done && lv_async_call(apply_levels, &job) == LV_RESULT_OK;
+    lvgl_port_unlock();
+    if (queued) xSemaphoreTake(job.done, portMAX_DELAY);
+    else strlcpy(out, "调节任务内存不足，请重试", size);
+    if (job.done) vSemaphoreDelete(job.done);
+}
+
+static int ask_once(char *message, size_t size, char **video)
 {
     deepseek_t ds = {.music_command = MUSIC_NO_COMMAND};
     char *question = NULL, *answer = NULL;
@@ -188,6 +228,13 @@ static int ask_once(char *message, size_t size)
     progress("DeepSeek 正在回答", question, NULL);
     answer = deepseek_answer(&ds, question, previous_question, previous_answer, music_available(), current_track);
     if (!answer) goto finish;
+    if (ds.device.levels_requested || ds.device.video_requested) {
+        free(answer);
+        answer = calloc(1, 1024);
+        if (!answer) { result = "处理设备指令时内存不足"; goto finish; }
+        if (ds.device.levels_requested) run_levels(&ds.device, answer, 1024);
+        else *video = video_find(ds.device.video_title, ds.device.video_index, answer, 1024);
+    }
     if (ds.weather_requested) {
         progress("正在查询天气", question, NULL);
         free(answer);
@@ -200,9 +247,17 @@ static int ask_once(char *message, size_t size)
             lvgl_port_unlock();
         }
     }
-    progress(ds.music_command != MUSIC_NO_COMMAND ? "正在处理音乐指令" : "正在合成语音", question, answer);
+    bool silent_confirmation = false;
+    if (ds.device.levels_requested) {
+        lvgl_port_lock(0);
+        silent_confirmation = device_volume() == 0;
+        lvgl_port_unlock();
+    }
+    progress(*video ? "正在打开视频" : silent_confirmation ? "已处理设备指令" :
+             ds.music_command != MUSIC_NO_COMMAND ? "正在处理音乐指令" : "正在合成语音", question, answer);
     free(previous_question); previous_question = question; question = NULL;
     free(previous_answer); previous_answer = answer; answer = NULL;
+    if (*video || silent_confirmation) { result = previous_answer; goto finish; }
     if (ds.music_command != MUSIC_NO_COMMAND) { result = "已收到音乐指令"; goto finish; }
     reply = storage_create_reply(reply_path);
     if (!reply) { result = "无法写入语音缓存，请检查 TF 卡"; goto finish; }
@@ -227,11 +282,17 @@ static void begin_recording(void)
     set_state(RECORDING, "正在听，停顿 3 秒自动发送");
 }
 
+static void video_feedback(const char *message)
+{
+    if (page) lv_label_set_text(status, message);
+}
+
 static void audio_worker(void *arg)
 {
     int track = (int)(intptr_t)arg;
     uint64_t position = 0;
     char result[128] = "";
+    char *video = NULL;
     for (;;) {
         if (track >= 0) {
             if (!play_music(track, &position, result, sizeof(result))) break;
@@ -239,7 +300,8 @@ static void audio_worker(void *arg)
             begin_recording();
             lvgl_port_unlock();
         }
-        int command = ask_once(result, sizeof(result));
+        int command = ask_once(result, sizeof(result), &video);
+        if (video) break;
         if (command == MUSIC_STOP) { strlcpy(result, "已停止播放", sizeof(result)); break; }
         if (command == MUSIC_NO_COMMAND) {
             if (track < 0) break;
@@ -254,7 +316,13 @@ static void audio_worker(void *arg)
     ESP_LOGI("talk", "%s", result);
     lvgl_port_lock(0);
     set_state(IDLE, result);
-    wake_word_pause(false);
+    if (video) {
+        lv_display_trigger_activity(NULL);
+        if (!video_movie_open(lv_layer_top(), video, video_feedback))
+            video_feedback("视频打开失败，请检查文件格式和 TF 卡");
+        free(video);
+    }
+    if (!video_movie_active()) wake_word_pause(false);
     lvgl_port_unlock();
     vTaskDeleteWithCaps(NULL);
 }

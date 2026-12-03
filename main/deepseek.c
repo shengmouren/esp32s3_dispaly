@@ -151,15 +151,18 @@ static char *extract_text(deepseek_t *ds, uint8_t *body, bool chat, unsigned ava
                     ds->weather_requested = true;
                     strlcpy(ds->weather_city, item ? item->valuestring : "", sizeof(ds->weather_city));
                 }
-            } else if (available) ds->music_command = parse_music_command(name, parsed, available);
+            } else if (!device_tool_parse(&ds->device, name, parsed) && available)
+                ds->music_command = parse_music_command(name, parsed, available);
             cJSON_Delete(parsed);
         }
     }
     const char *value = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(obj, chat ? "content" : "text"));
     char *copy = has_call ? (ds->weather_requested ? strdup("正在查询天气") :
+                             ds->device.levels_requested || ds->device.video_requested ? strdup("正在执行设备指令") :
                              ds->music_command != MUSIC_NO_COMMAND ? strdup("已收到音乐指令") : NULL) :
                  value && *value ? strdup(value) : NULL;
-    if (!copy) strlcpy(ds->error, chat ? "没有收到文字回答" : "没有识别到说话，请再试一次", sizeof(ds->error));
+    if (!copy) strlcpy(ds->error, has_call ? "指令无效，请一次说一个操作" :
+                       chat ? "没有收到文字回答" : "没有识别到说话，请再试一次", sizeof(ds->error));
     cJSON_Delete(root);
     return copy;
 }
@@ -201,6 +204,7 @@ char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, 
 {
     ds->music_command = MUSIC_NO_COMMAND;
     ds->weather_requested = false;
+    ds->device = (device_tools_t){0};
     ds->weather_city[0] = 0;
     cJSON *request = cJSON_CreateObject();
     cJSON *messages = cJSON_AddArrayToObject(request, "messages");
@@ -231,10 +235,14 @@ char *deepseek_answer(deepseek_t *ds, const char *question, const char *last_q, 
         cJSON_Delete(music);
         tools_ready = false;
     }
-    if (messages && thinking && tools_ready && cJSON_AddStringToObject(request, "model", "deepseek-flash") &&
+    if (messages && thinking && tools_ready && device_tools_register(tools) && cJSON_AddStringToObject(request, "model", "deepseek-flash") &&
         cJSON_AddNumberToObject(request, "max_tokens", 160) &&
         cJSON_AddStringToObject(thinking, "type", "disabled") &&
-        add_message(messages, "system", "你是语音助手。用简短自然的中文口语回答，通常一到三句话，适合直接朗读。") &&
+        add_message(messages, "system",
+            "你是板上的语音助手。一般问题用一到三句中文口语回答。"
+            "用户要求修改或查询本机亮度、音量、静音时，本轮必须调用 control_levels。"
+            "“再调低五个百分点”这类追问也必须重新调用工具，传相对变化量。前一轮回答仅供理解上下文，不能用来推算当前值。"
+            "要求播放本地视频必须调用 play_video。每轮至多调用一个工具。由板子实际执行并反馈结果，你不能用文字代替工具或声称操作已完成。") &&
         add_message(messages, "system", available ? catalog : "当前本地曲库不可用，请检查存储卡。") &&
         (!last_q || !last_a || (add_message(messages, "user", last_q) && add_message(messages, "assistant", last_a))) &&
         add_message(messages, "user", question)) {
