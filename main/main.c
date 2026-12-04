@@ -12,6 +12,7 @@
 #include "idle_movie.h"
 #include "ui_style.h"
 #include "network_ui.h"
+#include "yueta_ui.h"
 #include "storage.h"
 #include "voice_io.h"
 #include "voice_key.h"
@@ -280,11 +281,10 @@ static void make_home(lv_obj_t *logo)
     audio_buttons[RECORD] = make_button(audio, "录 3 秒", 8, 59, 82, 47, on_press, LV_EVENT_PRESSED, RECORD);
     audio_buttons[PLAY] = make_button(audio, "回放", 97, 59, 82, 47, on_press, LV_EVENT_PRESSED, PLAY);
     audio_buttons[SAVE] = make_button(audio, "存到卡", 186, 59, 82, 47, on_press, LV_EVENT_PRESSED, SAVE);
-    wifi_button = make_button(screen, "Wi-Fi  设置", 12, 252, 164, 54, open_network, LV_EVENT_CLICKED, RADIO_WIFI);
-    ble_button = make_button(screen, "蓝牙设备", 184, 252, 131, 54, open_network, LV_EVENT_CLICKED, RADIO_BLE);
-    ui_button_at(screen, "屏幕和声音", 323, 252, 145, 54, false, device_settings_open, NULL);
-    button_icon(wifi_button, LV_SYMBOL_WIFI, LV_ALIGN_LEFT_MID, 14);
-    button_icon(ble_button, LV_SYMBOL_BLUETOOTH, LV_ALIGN_LEFT_MID, 5);
+    wifi_button = make_button(screen, "Wi-Fi  设置", 12, 252, 130, 54, open_network, LV_EVENT_CLICKED, RADIO_WIFI);
+    ble_button = make_button(screen, "蓝牙设备", 149, 252, 91, 54, open_network, LV_EVENT_CLICKED, RADIO_BLE);
+    ui_button_at(screen, "粤塔开关", 247, 252, 103, 54, false, yueta_ui_open, NULL);
+    ui_button_at(screen, "屏幕和声音", 357, 252, 111, 54, false, device_settings_open, NULL);
 }
 
 static unsigned peak_permille(const int16_t *clip)

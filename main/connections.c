@@ -53,6 +53,7 @@ static unsigned link_id;
 static SemaphoreHandle_t power_lock;
 static int desired_power = -1;
 static bool power_confirmed, power_discovery_done;
+static usb_state_t reported_power;
 static uint16_t power_attribute;
 static tdq5_channel_t plug_channels[TDQ5_CHANNEL_COUNT];
 static int previous_channel;
@@ -392,6 +393,7 @@ static int gap_event(struct ble_gap_event *event, void *arg)
                 set_locked(RADIO_BLE, NET_UP, msg);
                 inspect = selected_tdq5;
                 if (yueta_matches(joining[RADIO_BLE].name)) {
+                    reported_power = USB_UNKNOWN;
                     power_discovery_done = false;
                     start_yueta = link_id;
                     v->yueta_session = true;
@@ -733,9 +735,16 @@ void net_yueta_ack(unsigned id, bool on)
 {
     xSemaphoreTake(lock, portMAX_DELAY);
     net_view_t *v = &views[RADIO_BLE];
-    if (v->phase == NET_UP && v->yueta_session && link_id == id && v->yueta_busy && desired_power == (int)on) {
-        power_confirmed = true;
-        ESP_LOGI(TAG, "Yueta USB confirmed %s", on ? "ON" : "OFF");
+    if (v->phase == NET_UP && v->yueta_session && link_id == id) {
+        usb_state_t state = on ? USB_ON : USB_OFF;
+        if (state != reported_power) {
+            reported_power = state;
+            ++v->revision;
+        }
+        if (v->yueta_busy && desired_power == (int)on) {
+            power_confirmed = true;
+            ESP_LOGI(TAG, "Yueta USB confirmed %s", on ? "ON" : "OFF");
+        }
     }
     xSemaphoreGive(lock);
 }
@@ -758,15 +767,40 @@ static const char *power_target(net_peer_t *peer, bool *connect)
     return *connect ? NULL : found ? "有多个粤塔开关，请先在蓝牙页选一个" : "请先在蓝牙页连接一次粤塔开关";
 }
 
-void net_yueta_power(bool on, char *result, size_t size)
+void net_yueta_status(yueta_status_t *status)
+{
+    *status = (yueta_status_t){0};
+    if (!lock) {
+        strlcpy(status->hint, "蓝牙尚未就绪", sizeof(status->hint));
+        return;
+    }
+    xSemaphoreTake(lock, portMAX_DELAY);
+    const net_view_t *v = &views[RADIO_BLE];
+    net_peer_t peer = {0};
+    bool reconnect = false;
+    const char *hint = power_target(&peer, &reconnect);
+    status->revision = v->revision;
+    if (!hint) {
+        strlcpy(status->device, peer.name, sizeof(status->device));
+        status->can_control = reconnect || (v->yueta_ready && !v->yueta_busy);
+        if (v->phase == NET_UP && v->yueta_ready) status->power = reported_power;
+        if (reconnect) hint = "已保存 · 点开灯或关灯时自动连接";
+        else if (v->yueta_ready && !v->yueta_busy) hint = "蓝牙已连接";
+        else hint = v->status;
+    }
+    strlcpy(status->hint, hint, sizeof(status->hint));
+    xSemaphoreGive(lock);
+}
+
+bool net_yueta_power(bool on, char *result, size_t size)
 {
     if (!power_lock || !xSemaphoreTake(power_lock, 0)) {
         strlcpy(result, "蓝牙控制未就绪或正在执行，请稍后重试", size);
-        return;
+        return false;
     }
     net_view_t *v = &views[RADIO_BLE];
     net_peer_t peer = {0};
-    bool connect = false;
+    bool connect = false, confirmed = false;
     xSemaphoreTake(lock, portMAX_DELAY);
     const char *message = power_target(&peer, &connect);
     xSemaphoreGive(lock);
@@ -789,6 +823,7 @@ void net_yueta_power(bool on, char *result, size_t size)
     } else {
         id = link_id;
         v->yueta_busy = true;
+        reported_power = USB_UNKNOWN;
         power_confirmed = false;
         desired_power = on;
         set_locked(RADIO_BLE, NET_UP, "正在等待粤塔开关确认…");
@@ -799,9 +834,11 @@ void net_yueta_power(bool on, char *result, size_t size)
             vTaskDelay(pdMS_TO_TICKS(25));
             xSemaphoreTake(lock, portMAX_DELAY);
         }
-        message = power_confirmed && link_id == id && !rc ? (on ? "粤塔 USB 灯已开启" : "粤塔 USB 灯已关闭") :
+        confirmed = power_confirmed && link_id == id && !rc;
+        message = confirmed ? (on ? "粤塔 USB 灯已开启" : "粤塔 USB 灯已关闭") :
                   "粤塔开关未确认，供电状态未知";
         if (link_id == id && v->phase == NET_UP) {
+            if (!power_confirmed || rc) reported_power = USB_UNKNOWN;
             v->yueta_busy = false;
             set_locked(RADIO_BLE, NET_UP, message);
             // A late acknowledgement must never confirm a future command on this link.
@@ -816,4 +853,5 @@ void net_yueta_power(bool on, char *result, size_t size)
 done:
     strlcpy(result, message, size);
     xSemaphoreGive(power_lock);
+    return confirmed;
 }

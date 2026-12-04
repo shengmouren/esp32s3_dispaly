@@ -32,7 +32,15 @@ void net_scan(radio_t radio);
 void net_connect(radio_t radio, const net_peer_t *peer, const char *password);
 void net_disconnect(radio_t radio);
 void net_inspect_ble_services(void);
-void net_yueta_power(bool on, char *result, size_t size);
+typedef enum { USB_UNKNOWN, USB_OFF, USB_ON } usb_state_t;
+typedef struct {
+    unsigned revision;
+    usb_state_t power;
+    bool can_control;
+    char device[33], hint[112];
+} yueta_status_t;
+void net_yueta_status(yueta_status_t *status);
+bool net_yueta_power(bool on, char *result, size_t size);
 void net_plug_control(int action);
 bool wifi_personal(const net_peer_t *peer);
 void net_wifi_editing(bool editing);
