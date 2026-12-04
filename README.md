@@ -62,7 +62,7 @@ TF 卡支持 FAT32 和 exFAT。固件按原有文件系统挂载，卡上的文�
 
 ## 电池与充电
 
-单节 3.7 V 聚合锂电池按极性接板背 BAT 插座，接入 5 V USB-C 后由板载 TP4054 管理充电。首页和 DeepSeek 对话页每约 3 秒更新电量图标，以电池端电压估算百分比，读数无效时显示双横线。插着 USB 或扬声器大音量工作时，端电压会受充电或负载影响。板上没有向主控提供充电电流和充满信号；百分比也无法单独判断 USB 供电时电池是否在位。[厂家电池规格](https://www.lcdwiki.com/zh/3.5inch_ESP32-S3_Display) · [充电及电压检测原理图](https://www.lcdwiki.com/res/ES3C35P/ESP32-S3%E5%8E%9F%E7%90%86%E5%9B%BE.pdf)
+单节 3.7 V 聚合锂电池按极性接板背 BAT 插座，接入 5 V USB-C 后由板载 TP4054 管理充电。首页和 DeepSeek 对话页用 ~ 标示估算电量。进入 **屏幕和声音 → 睡眠与电量** 可同时看到最新电池端电压（V），约每 3 秒更新。开机约 6 秒收集首批有效读数，之后对百分比平滑，以减轻插拔 USB、播放声音时的短时波动；持续低电压会优先反映。百分比只作参考。测实际续航时，请观察拔掉 USB 后到关机的使用时间。板上没有向主控提供充电电流和充满信号，USB 供电时也不能仅凭电压判断电池是否在位。[厂家电池规格](https://www.lcdwiki.com/zh/3.5inch_ESP32-S3_Display) · [充电及电压检测原理图](https://www.lcdwiki.com/res/ES3C35P/ESP32-S3%E5%8E%9F%E7%90%86%E5%9B%BE.pdf)
 
 ## TF 卡管理
 
@@ -164,7 +164,7 @@ Wi-Fi 与 Bluetooth LE 页面各有一个 **已保存** 按钮。板子在 Wi-Fi
 
 把兼容的单文件 MP4 复制到 TF 卡的 `/video/`，在首页点 **视频** 后选文件，也可以让 DeepSeek “播放第一个视频”。声音取自 MP4 内的 AAC 音轨。轻点画面可退出。
 
-建议使用 H.264 Constrained Baseline、320 × 240 以内、12 fps，音轨用 AAC-LC 或静音。手机录制的高清 High Profile、HEVC 等素材可在电脑上运行下面的命令，生成可直接拷到卡上的单个 MP4。源文件与输出目录分开放。
+电脑转换工具的 MP4 预设按比例缩放到 256 × 144 以内、16 fps，使用适合板上软解的 H.264 Constrained Baseline，声音使用 AAC-LC。已有的 320 × 240 / 12 fps 兼容文件仍可打开。要转换手机录的高清 High Profile 或 HEVC 素材，请把源文件与输出目录分开。
 
 ```powershell
 python tools/prepare_video.py "D:\影片\短片.mp4" "E:\video" --mp4

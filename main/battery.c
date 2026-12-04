@@ -3,6 +3,7 @@
 #include "talk.h"
 #include "idle_movie.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
@@ -14,8 +15,11 @@
 static adc_oneshot_unit_handle_t adc;
 static adc_cali_handle_t calibration;
 static adc_channel_t channel;
-static int filtered_mv;
-static int64_t next_read, next_log;
+enum { WINDOW = 5, FILTER_SCALE = 16 };
+static int samples[WINDOW], sample_count, sample_index;
+static int latest_mv, filtered_q4, shown_pct = -1;
+static int64_t next_log;
+static lv_timer_t *sampler;
 
 static bool alerts, warned;
 static unsigned low_samples;
@@ -108,27 +112,60 @@ static int percent(int mv)
     return 100;
 }
 
+// A median rejects short load steps. The slower estimate follows sustained changes.
+static void update_estimate(int mv)
+{
+    if (mv < 2700 || mv > 4350) {
+        latest_mv = filtered_q4 = sample_count = sample_index = 0;
+        shown_pct = -1;
+        return;
+    }
+    latest_mv = mv;
+    samples[sample_index] = mv;
+    sample_index = (sample_index + 1) % WINDOW;
+    if (sample_count < WINDOW) ++sample_count;
+    if (sample_count < 3) return;
+    int sorted[WINDOW];
+    for (int i = 0; i < sample_count; ++i) {
+        int j = i;
+        while (j > 0 && sorted[j-1] > samples[i]) {
+            sorted[j] = sorted[j-1];
+            --j;
+        }
+        sorted[j] = samples[i];
+    }
+    int middle = sorted[sample_count / 2];
+    int target = middle * FILTER_SCALE;
+    if (!filtered_q4 || (middle <= 3500 && target < filtered_q4)) {
+        filtered_q4 = target;
+    } else {
+        int delta = target - filtered_q4;
+        int step = (abs(delta) + FILTER_SCALE - 1) / FILTER_SCALE;
+        filtered_q4 += delta < 0 ? -step : step;
+    }
+    shown_pct = percent((filtered_q4 + FILTER_SCALE / 2) / FILTER_SCALE);
+}
+
 // Shared by all widgets on the LVGL task.
-static void sample(void)
+static void sample(lv_timer_t *timer)
 {
     int64_t now = esp_timer_get_time();
-    if (now < next_read || !calibration) return;
-    next_read = now + 3000000;
+    if (!calibration) return;
     int total = 0, low = 4096, high = 0, mv = 0;
     for (int i = 0; i < 16; ++i) {
         int raw;
-        if (adc_oneshot_read(adc, channel, &raw) != ESP_OK) { filtered_mv = 0; low_samples = 0; return; }
+        if (adc_oneshot_read(adc, channel, &raw) != ESP_OK) { update_estimate(0); low_samples = 0; return; }
         total += raw;
         if (raw < low) low = raw;
         if (raw > high) high = raw;
     }
-    if (adc_cali_raw_to_voltage(calibration, (total-low-high)/14, &mv) != ESP_OK) { filtered_mv = 0; low_samples = 0; return; }
+    if (adc_cali_raw_to_voltage(calibration, (total-low-high)/14, &mv) != ESP_OK) { update_estimate(0); low_samples = 0; return; }
     mv *= 2; // R14 and R15 are both 100 kOhm.
-    if (mv < 2700 || mv > 4350) filtered_mv = 0;
-    else filtered_mv = filtered_mv ? (3*filtered_mv + mv + 2)/4 : mv;
-    low_battery(filtered_mv ? percent(filtered_mv) : -1);
+    update_estimate(mv);
+    low_battery(shown_pct);
     if (now >= next_log) {
-        ESP_LOGI("battery", "BAT %d mV, estimated %d%%", mv, filtered_mv ? percent(filtered_mv) : -1);
+        ESP_LOGI("battery", "BAT %d mV, filtered %d mV, estimated %d%%",
+                 mv, filtered_q4 / FILTER_SCALE, shown_pct);
         next_log = now + 30000000;
     }
 }
@@ -136,13 +173,19 @@ static void sample(void)
 static void refresh(lv_timer_t *timer)
 {
     lv_obj_t *label = lv_timer_get_user_data(timer);
-    sample();
-    const int pct = filtered_mv ? percent(filtered_mv) : -1;
+    const int pct = shown_pct;
     const char *icon = pct >= 88 ? LV_SYMBOL_BATTERY_FULL : pct >= 63 ? LV_SYMBOL_BATTERY_3 :
                        pct >= 38 ? LV_SYMBOL_BATTERY_2 : pct >= 13 ? LV_SYMBOL_BATTERY_1 : LV_SYMBOL_BATTERY_EMPTY;
-    char text[24];
-    if (pct >= 0) snprintf(text, sizeof(text), "%s %d%%", icon, pct);
+    char text[40];
+    if (pct >= 0) snprintf(text, sizeof(text), "%s ~%d%%", icon, pct);
     else snprintf(text, sizeof(text), "%s --", icon);
+    if (lv_obj_has_flag(label, LV_OBJ_FLAG_USER_1)) {
+        size_t used = strlen(text);
+        int centivolts = (latest_mv + 5) / 10;
+        if (latest_mv) snprintf(text + used, sizeof(text) - used, "    %d.%02d V",
+                                centivolts / 100, centivolts % 100);
+        else snprintf(text + used, sizeof(text) - used, "    -- V");
+    }
     if (strcmp(lv_label_get_text(label), text)) {
         lv_label_set_text(label, text);
         lv_obj_set_style_text_color(label, lv_color_hex(pct < 0 ? UI_MUTED : pct <= 10 ? 0xb35036 : UI_INK), 0);
@@ -151,11 +194,16 @@ static void refresh(lv_timer_t *timer)
 
 static void remove_timer(lv_event_t *event) { lv_timer_delete(lv_event_get_user_data(event)); }
 
-void battery_icon(lv_obj_t *parent, int x, int y)
+void battery_icon(lv_obj_t *parent, int x, int y, bool show_voltage)
 {
+    if (!sampler) {
+        sampler = lv_timer_create(sample, 3000, NULL);
+        sample(NULL);
+    }
     lv_obj_t *label = lv_label_create(parent);
     lv_obj_set_pos(label, x, y);
     lv_obj_set_style_text_font(label, LV_FONT_DEFAULT, 0);
+    if (show_voltage) lv_obj_add_flag(label, LV_OBJ_FLAG_USER_1);
     lv_label_set_text(label, LV_SYMBOL_BATTERY_EMPTY " --");
     lv_timer_t *timer = lv_timer_create(refresh, 3000, label);
     if (timer) {

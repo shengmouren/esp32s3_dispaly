@@ -497,7 +497,7 @@ void talk_open(lv_event_t *event)
     button("音量", 301, 8, 78, device_settings_open);
     lv_obj_t *title = lv_label_create(page);
     lv_label_set_text(title, "DeepSeek 对话");
-    battery_icon(page, 230, 22);
+    battery_icon(page, 230, 22, false);
     lv_obj_set_pos(title, 99, 20);
     conversation = lv_obj_create(page);
     ui_surface(conversation, true);

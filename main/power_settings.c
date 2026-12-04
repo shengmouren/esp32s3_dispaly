@@ -124,7 +124,7 @@ void power_settings_open(lv_event_t *event)
     page = ui_page(lv_screen_active());
     ui_button_at(page,"返回",12,8,72,44,false,close_page,NULL);
     ui_label_at(page,"睡眠与电量",100,20,157);
-    battery_icon(page,376,19);
+    battery_icon(page,295,19,true);
     status = ui_label_at(page,"",16,71,448);
     ui_button_at(page,"10 分钟",12,109,144,52,false,schedule,(void *)10);
     ui_button_at(page,"20 分钟",168,109,144,52,false,schedule,(void *)20);
