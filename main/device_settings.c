@@ -1,4 +1,5 @@
 #include "device_settings.h"
+#include "power_settings.h"
 #include <stdio.h>
 #include <string.h>
 #include "board.h"
@@ -101,7 +102,8 @@ void device_settings_open(lv_event_t *event)
     page = ui_page(lv_screen_active());
     ui_button_at(page, "返回", 12, 8, 70, 44, false, close_page, NULL);
     ui_label_at(page, "屏幕和声音", 97, 20, 174);
-    feedback = ui_label_at(page, "", 263, 20, 200);
+    ui_button_at(page, "睡眠与电量", 344, 8, 124, 44, false, power_settings_open, NULL);
+    feedback = ui_label_at(page, "", 193, 20, 141);
     lv_obj_set_style_text_align(feedback, LV_TEXT_ALIGN_RIGHT, 0);
     for (int i = 0; i < LEVEL_COUNT; ++i) {
         lv_obj_t *box = lv_obj_create(page);

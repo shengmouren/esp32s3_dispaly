@@ -1,4 +1,5 @@
 #include "board.h"
+#include "esp_sleep.h"
 #include "device_settings.h"
 #include "driver/ledc.h"
 
@@ -73,6 +74,18 @@ static uint32_t backlight_duty(unsigned percent)
     return (1023 * percent + 50) / 100;
 }
 
+void board_sleep(void)
+{
+    ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, 0);
+    gpio_set_direction(GPIO_NUM_41, GPIO_MODE_OUTPUT);
+    gpio_set_level(GPIO_NUM_41, 0);
+    gpio_hold_en(GPIO_NUM_41);
+    gpio_set_level(GPIO_NUM_1, 1);
+    gpio_hold_en(GPIO_NUM_1);
+    gpio_deep_sleep_hold_en();
+    esp_deep_sleep_start();
+}
+
 esp_err_t board_set_brightness(unsigned percent)
 {
     if (percent < BRIGHTNESS_MIN || percent > 100) return ESP_ERR_INVALID_ARG;
@@ -118,6 +131,7 @@ static esp_err_t start_panel(lv_display_t **display)
     *display = lvgl_port_add_disp(&cfg);
     ESP_RETURN_ON_FALSE(*display, ESP_ERR_NO_MEM, TAG, "LVGL display");
     gpio_deep_sleep_hold_dis();
+    gpio_hold_dis(GPIO_NUM_1);
     ESP_RETURN_ON_ERROR(gpio_hold_dis(GPIO_NUM_41), TAG, "Release backlight");
     const ledc_timer_config_t timer = {
         .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT,

@@ -85,6 +85,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 2.6.2
+  espressif/esp_audio_codec:
+    component_hash: a5b9275af74247e3ce536d16a7080e4d77207a185b63e1bea368eb4d57176c2b
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 2.6.2
   espressif/esp_codec_dev:
     component_hash: df70f10af8d7b922add7b9d07372c9c97ab356e58d72b7a892050227c2d44348
     dependencies:
@@ -95,6 +105,27 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.5.11
+  espressif/esp_extractor:
+    component_hash: d2e99ae3e45f2d3b0b35d5615e0ef32d5b813daed6f79253aab94b6e76445086
+    dependencies: []
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.0.7
+  espressif/esp_h264:
+    component_hash: 6cbda8cbf318aa041c5fc0f5b01f690857f7fdfd9796fa35f51826190ab6d993
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=4.4'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    targets:
+    - esp32s3
+    - esp32s31
+    - esp32p4
+    version: 1.5.1
   espressif/esp_lcd_st77922:
     component_hash: a4b2f74026d00ef184c9560abbff5ff3098229acff507ad1104450930e2a1f59
     dependencies:
@@ -180,11 +211,14 @@ dependencies:
 direct_dependencies:
 - espressif/cjson
 - espressif/esp-sr
+- espressif/esp_audio_codec
 - espressif/esp_codec_dev
+- espressif/esp_extractor
+- espressif/esp_h264
 - espressif/esp_lcd_st77922
 - espressif/esp_lvgl_port
 - espressif/esp_new_jpeg
 - lvgl/lvgl
-manifest_hash: ca97ffe1b677b4f18f89b8c9e9f507c4b8a8a33a2a192af517713821320a7e5d
+manifest_hash: 89e8caa034c0115cbcec4f0d49b7946ced28275e7e917e7353614aa942e71311
 target: esp32s3
 version: 3.0.0

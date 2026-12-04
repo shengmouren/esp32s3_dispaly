@@ -1,4 +1,6 @@
 #include "idle_movie.h"
+#include "mp4_player.h"
+#include <strings.h>
 #include "board.h"
 #include "voice_io.h"
 #include "wake_word.h"
@@ -39,8 +41,9 @@ typedef struct {
     atomic_bool stop_reader, reader_done;
 } movie_t;
 
+static movie_t *playing;
 static bool video_active;
-bool video_movie_active(void) { return video_active; }
+bool video_movie_active(void) { return video_active || mp4_active(); }
 
 // JPEG segments can contain marker-like bytes. Skip length-prefixed payloads,
 // and only recognize unescaped markers inside an entropy-coded scan.
@@ -225,6 +228,7 @@ static void deleted(lv_event_t *event)
     if (was_video) {
         ESP_LOGI("video", "Read %u frames, displayed %u in %lld ms, audio %d",
                  m->read_count, m->sent_count, (long long)((esp_timer_get_time() - m->start) / 1000), m->audio_task);
+        playing = NULL;
         video_active = false;
     }
     release(m);
@@ -240,6 +244,12 @@ static void finish_video(movie_t *m, const char *message)
     m->notify(message);
     lv_display_trigger_activity(NULL);
     lv_obj_delete_async(m->overlay);
+}
+
+void video_movie_stop(void)
+{
+    if (playing) finish_video(playing, "已停止播放");
+    mp4_stop();
 }
 
 static void stop_video(lv_event_t *event) { finish_video(lv_event_get_user_data(event), "已退出播放"); }
@@ -354,6 +364,7 @@ static lv_obj_t *open_movie(lv_obj_t *parent, const char *path, video_status_cb 
     m->start = m->window = esp_timer_get_time();
     lv_obj_add_event_cb(m->overlay, deleted, LV_EVENT_DELETE, m);
     if (path) {
+        playing = m;
         video_active = true;
         wake_word_pause(true);
         lv_obj_add_event_cb(m->overlay, stop_video, LV_EVENT_CLICKED, m);
@@ -380,5 +391,8 @@ lv_obj_t *idle_movie_open(lv_obj_t *parent) { return open_movie(parent, NULL, NU
 
 bool video_movie_open(lv_obj_t *parent, const char *path, video_status_cb status)
 {
-    return !video_active && path && status && open_movie(parent, path, status) != NULL;
+    if (video_movie_active() || !path || !status) return false;
+    const char *ext = strrchr(path, '.');
+    if (ext && !strcasecmp(ext, ".mp4")) return mp4_open(parent, path, status);
+    return open_movie(parent, path, status) != NULL;
 }

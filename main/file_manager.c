@@ -31,7 +31,7 @@ static bool video_file(const FILINFO *f)
 {
     const char *ext = strrchr(f->fname, '.');
     return !(f->fattrib & AM_DIR) && ext &&
-        (!strcasecmp(ext, ".mjp") || !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg"));
+        (!strcasecmp(ext, ".mp4") || !strcasecmp(ext, ".mjp") || !strcasecmp(ext, ".mjpg") || !strcasecmp(ext, ".mjpeg"));
 }
 
 char *video_find(const char *title, int index, char *message, size_t size)
@@ -136,7 +136,7 @@ static void render(void)
     lv_obj_set_state(fs->next, LV_STATE_DISABLED, fs->count <= PER_PAGE);
     lv_label_set_text_fmt(fs->number, "第 %u 页", fs->offset / PER_PAGE + 1);
     if (!fs->count) ui_label_at(fs->list, fs->videos ?
-        "没有可播放的视频。将转换后的 MJPEG 文件复制到 /video，再点刷新。" : "目录为空", 0, 0, 410);
+        "没有可播放的视频。将 MP4 或 MJPEG 复制到 /video，再点刷新。" : "目录为空", 0, 0, 410);
     for (unsigned i = 0; i < fs->count && i < PER_PAGE; ++i) {
         const FILINFO *info = &fs->entries[i];
         lv_obj_t *row = ui_button_at(fs->list, info->fname, 0, 0, 437, 45, false, choose, (void *)(uintptr_t)i);

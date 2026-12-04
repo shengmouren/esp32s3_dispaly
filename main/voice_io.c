@@ -182,7 +182,7 @@ esp_err_t voice_read_pcm(int16_t *samples, size_t count)
     return res;
 }
 
-static esp_err_t capture(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used, vad_handle_t vad)
+static esp_err_t capture(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used, vad_handle_t vad, bool followup)
 {
     ESP_RETURN_ON_FALSE(samples && count && used, ESP_ERR_INVALID_ARG, TAG, "Empty capture buffer");
     *used = vad ? reply_echo_prefix(samples, count) : 0;
@@ -205,7 +205,8 @@ static esp_err_t capture(int16_t *samples, size_t count, const atomic_bool *stop
             voiced = speech ? voiced + 1 : 0;
             if (voiced >= 3) heard = true;
             if (speech && heard) last_voice = *used;
-            if (*used - last_voice >= 3 * VOICE_SAMPLE_RATE) break;
+            size_t timeout = (!heard && followup ? 5 : 3) * VOICE_SAMPLE_RATE;
+            if (*used - last_voice >= timeout) break;
         }
     }
     if (vad && !heard) { *used = 0; return ESP_OK; }
@@ -216,14 +217,14 @@ static esp_err_t capture(int16_t *samples, size_t count, const atomic_bool *stop
 
 esp_err_t voice_record_until(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used)
 {
-    return capture(samples, count, stop, used, NULL);
+    return capture(samples, count, stop, used, NULL, false);
 }
 
-esp_err_t voice_record_question(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used)
+esp_err_t voice_record_question(int16_t *samples, size_t count, const atomic_bool *stop, size_t *used, bool followup)
 {
     vad_handle_t vad = vad_create(VAD_MODE_2);
     if (!vad) return ESP_ERR_NO_MEM;
-    esp_err_t err = capture(samples, count, stop, used, vad);
+    esp_err_t err = capture(samples, count, stop, used, vad, followup);
     vad_destroy(vad);
     return err;
 }
@@ -274,6 +275,27 @@ esp_err_t voice_play_reply(FILE *pcm24, bool (*take_interrupt)(void), bool *inte
     }
     esp_err_t mute = gpio_set_level(amp_enable_n, 1);
     return err == ESP_OK ? mute : err;
+}
+
+esp_err_t voice_media_start(unsigned rate)
+{
+    if (!codec) return ESP_ERR_INVALID_STATE;
+    esp_err_t err = change_rate(rate);
+    if (err == ESP_OK) err = gpio_set_level(amp_enable_n, 0);
+    if (err != ESP_OK) change_rate(VOICE_SAMPLE_RATE);
+    return err;
+}
+
+esp_err_t voice_media_write(int16_t *pcm, size_t samples)
+{
+    return esp_codec_dev_write(codec, pcm, samples * sizeof(*pcm));
+}
+
+void voice_media_end(bool drain)
+{
+    if (drain) vTaskDelay(pdMS_TO_TICKS(110));
+    gpio_set_level(amp_enable_n, 1);
+    change_rate(VOICE_SAMPLE_RATE);
 }
 
 esp_err_t voice_play_video(FILE *pcm16, const atomic_bool *stop)

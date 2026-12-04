@@ -5,6 +5,7 @@
 #include <sys/stat.h>
 #include "board.h"
 #include "battery.h"
+#include "power_settings.h"
 #include "device_settings.h"
 #include "file_manager.h"
 #include "wake_word.h"
@@ -35,6 +36,7 @@ static const lv_image_dsc_t startup = {
 };
 
 static lv_obj_t *status, *card_status, *flag_tile;
+static bool home_audio_busy;
 static lv_obj_t *wake_hint, *video_button;
 static lv_obj_t *audio_buttons[3], *wifi_button, *ble_button, *chat_button;
 static QueueHandle_t commands;
@@ -138,6 +140,9 @@ static void show_flag(lv_event_t *event)
 
 static void check_home(lv_timer_t *timer)
 {
+    if (!home_audio_busy)
+        power_settings_tick();
+    if (device_sleep_pending()) return;
     static unsigned last_card_revision;
     unsigned revision = storage_revision();
     if (revision != last_card_revision) {
@@ -166,7 +171,7 @@ static void check_wake(lv_timer_t *timer)
         lv_label_set_text(wake_hint, wake_word_ready() ? "喊「大肥鱼」开始对话" : "唤醒不可用，可点语音对话");
         shown = true;
     }
-    if (video_movie_active() || talk_busy() || lv_obj_has_state(audio_buttons[RECORD], LV_STATE_DISABLED) || !wake_word_take()) return;
+    if (device_sleep_pending() || video_movie_active() || talk_busy() || lv_obj_has_state(audio_buttons[RECORD], LV_STATE_DISABLED) || !wake_word_take()) return;
     if (idle_flag) lv_obj_delete(idle_flag);
     lv_display_trigger_activity(NULL);
     talk_wake();
@@ -177,6 +182,7 @@ static void on_press(lv_event_t *event)
     action_t action = (action_t)(intptr_t)lv_event_get_user_data(event);
     static const char *const busy[] = {"正在录音，请说话…", "正在回放…", "正在保存 WAV…"};
     if (xQueueSend(commands, &action, 0) == pdTRUE) {
+        home_audio_busy = true;
         wake_word_pause(true);
         lv_indev_t *in = lv_indev_active();
         if (in) lv_indev_wait_release(in);
@@ -369,6 +375,7 @@ void app_main(void)
         }
         ESP_LOGI(TAG, "%s", message);
         lvgl_port_lock(0);
+        home_audio_busy = false;
         lv_label_set_text(status, message);
         lv_obj_remove_state(audio_buttons[RECORD], LV_STATE_DISABLED);
         lv_obj_remove_state(chat_button, LV_STATE_DISABLED);

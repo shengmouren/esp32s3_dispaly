@@ -1,4 +1,5 @@
 #include "talk.h"
+#include "power_settings.h"
 #include "battery.h"
 #include "ui_style.h"
 #include "device_settings.h"
@@ -41,6 +42,7 @@ static state_t state;
 static atomic_bool stop, cancel, repeat_requested;
 static bool interrupt_reply(void)
 {
+    if (device_sleep_pending()) return true;
     if (reply_echo_speech()) {
         wake_word_pause(true);
         atomic_store(&repeat_requested, true);
@@ -90,6 +92,17 @@ static void set_state(state_t s, const char *text)
     lv_obj_set_hidden(voice_command, !playing);
     lv_obj_set_width(talk, playing ? 106 : 302);
     lv_obj_set_x(talk, playing ? 362 : 12);
+}
+
+void talk_prepare_sleep(void)
+{
+    if (state == PLAYING) {
+        music_exit = STOP_MUSIC;
+        atomic_store(&interrupt_song, true);
+    } else if (state == RECORDING) {
+        atomic_store(&cancel, true);
+        atomic_store(&stop, true);
+    }
 }
 
 bool talk_busy(void)
@@ -204,7 +217,7 @@ static void run_levels(const device_tools_t *device, char *out, size_t size)
     if (job.done) vSemaphoreDelete(job.done);
 }
 
-static int ask_once(char *message, size_t size, char **video, bool *interrupted)
+static int ask_once(char *message, size_t size, char **video, bool *interrupted, bool followup, bool *answered)
 {
     deepseek_t ds = {.music_command = MUSIC_NO_COMMAND};
     char *question = NULL, *answer = NULL;
@@ -215,9 +228,9 @@ static int ask_once(char *message, size_t size, char **video, bool *interrupted)
     char reply_path[STORAGE_REPLY_PATH];
     record = heap_caps_malloc(RECORD_LIMIT * sizeof(*record), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!record) { result = "录音内存不足"; goto finish; }
-    if (voice_record_question(record, RECORD_LIMIT, &stop, &n) != ESP_OK) { result = "录音失败"; goto finish; }
+    if (voice_record_question(record, RECORD_LIMIT, &stop, &n, followup) != ESP_OK) { result = "录音失败"; goto finish; }
     if (atomic_load(&cancel)) { result = "已取消录音"; goto finish; }
-    if (!n) { result = "没有听到说话，请再喊大肥鱼"; goto finish; }
+    if (!n) { result = followup ? "本轮对话已结束" : "没有听到说话，请再喊大肥鱼"; goto finish; }
     if (n < VOICE_SAMPLE_RATE / 3) { result = "录音太短，请再说一次"; goto finish; }
     progress("录音完成，准备识别", NULL, NULL);
     esp_netif_t *sta = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
@@ -234,10 +247,10 @@ static int ask_once(char *message, size_t size, char **video, bool *interrupted)
     progress("正在识别语音", NULL, NULL);
     question = deepseek_transcribe(&ds, record, n);
     free(record); record = NULL;
-    if (!question) goto finish;
+    if (!question || device_sleep_pending()) goto finish;
     progress("DeepSeek 正在回答", question, NULL);
     answer = deepseek_answer(&ds, question, previous_question, previous_answer, music_available(), current_track);
-    if (!answer) goto finish;
+    if (!answer || device_sleep_pending()) goto finish;
     if (ds.device.levels_requested || ds.device.video_requested || ds.device.power_requested) {
         free(answer);
         answer = calloc(1, 1024);
@@ -306,6 +319,7 @@ static int ask_once(char *message, size_t size, char **video, bool *interrupted)
     if (*interrupted) { result = "正在听"; goto finish; }
     if (!synthesized) goto finish;
     if (play_err != ESP_OK) { result = "喇叭播放失败"; goto finish; }
+    *answered = true;
     result = "播放完成，可以继续提问";
 finish:
     if (reply) { fclose(reply); unlink(reply_path); }
@@ -343,18 +357,25 @@ static void audio_worker(void *arg)
             lvgl_port_unlock();
         }
         int command;
-        bool interrupted;
+        bool interrupted, answered, followup = false;
         do {
-            interrupted = false;
-            command = ask_once(result, sizeof(result), &video, &interrupted);
-            if (interrupted) {
-                ESP_LOGI("talk", "Reply interrupted; starting next recording");
+            interrupted = answered = false;
+            command = ask_once(result, sizeof(result), &video, &interrupted, followup, &answered);
+            if (device_sleep_pending()) { interrupted = false; break; }
+            followup = answered && track < 0;
+            if (interrupted || followup) {
+                ESP_LOGI("talk", "%s", followup ? "Listening for follow-up" : "Reply interrupted; starting next recording");
                 lvgl_port_lock(0);
                 lv_display_trigger_activity(NULL);
-                begin_recording();
+                if (followup) {
+                    atomic_store(&stop, false);
+                    atomic_store(&cancel, false);
+                    set_state(RECORDING, "可以接着说，5 秒无人声结束");
+                } else begin_recording();
                 lvgl_port_unlock();
             }
-        } while (interrupted);
+        } while (interrupted || followup);
+        if (device_sleep_pending()) { free(video); video = NULL; break; }
         if (video) break;
         if (command == MUSIC_STOP) { strlcpy(result, "已停止播放", sizeof(result)); break; }
         if (command == MUSIC_NO_COMMAND) {

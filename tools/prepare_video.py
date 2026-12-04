@@ -51,15 +51,43 @@ def convert(source, directory, ffmpeg, silent):
     return created
 
 
+def convert_mp4(source, directory, ffmpeg, silent):
+    if not source.is_file():
+        raise ValueError(f"找不到输入视频：{source}")
+    directory.mkdir(parents=True, exist_ok=True)
+    dest = directory / (source.stem + ".mp4")
+    if dest.exists():
+        raise ValueError("目标目录已有同名 MP4，请另选目录。")
+    with tempfile.TemporaryDirectory(prefix=".video-", dir=directory) as tmp:
+        stage = Path(tmp) / "clip.mp4"
+        filters = ("fps=12,scale=w='max(2,trunc(min(320,240*dar)/2)*2)':"
+                   "h='max(2,trunc(min(240,320/dar)/2)*2)',setsar=1")
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-i", str(source),
+               "-map", "0:v:0", "-vf", filters, "-c:v", "libx264", "-profile:v", "baseline",
+               "-pix_fmt", "yuv420p", "-level:v", "2.0", "-g", "24", "-bf", "0",
+               "-maxrate", "450k", "-bufsize", "900k"]
+        cmd += ["-an"] if silent else ["-map", "0:a:0?", "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "48k"]
+        subprocess.run(cmd + ["-movflags", "+faststart", str(stage)], check=True)
+        with dest.open("xb"):
+            pass
+        try:
+            os.replace(stage, dest)
+        except OSError:
+            dest.unlink(missing_ok=True)
+            raise
+    return [dest]
+
+
 def main():
     parser = argparse.ArgumentParser(description="转换为板上可播放的 25 fps MJPEG 和可选单声音轨。")
     parser.add_argument("source", type=Path, help="原始视频，例如 MP4")
     parser.add_argument("directory", type=Path, help="输出目录，例如 TF 卡的 video 文件夹")
     parser.add_argument("--ffmpeg", default="ffmpeg", help="ffmpeg 可执行文件路径")
     parser.add_argument("--silent", action="store_true", help="仅转换画面")
+    parser.add_argument("--mp4", action="store_true", help="输出一个带内嵌音轨的 H.264 Baseline MP4")
     args = parser.parse_args()
     try:
-        for dest in convert(args.source, args.directory, args.ffmpeg, args.silent):
+        for dest in (convert_mp4 if args.mp4 else convert)(args.source, args.directory, args.ffmpeg, args.silent):
             print(dest)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         print(f"转换失败：{exc}", file=sys.stderr)

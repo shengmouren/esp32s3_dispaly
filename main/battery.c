@@ -1,4 +1,7 @@
 #include "battery.h"
+#include "nvs.h"
+#include "talk.h"
+#include "idle_movie.h"
 #include <stdio.h>
 #include <string.h>
 #include "esp_adc/adc_cali.h"
@@ -14,8 +17,60 @@ static adc_channel_t channel;
 static int filtered_mv;
 static int64_t next_read, next_log;
 
+static bool alerts, warned;
+static unsigned low_samples;
+static lv_obj_t *banner;
+
+bool battery_alert_enabled(void) { return alerts; }
+
+bool battery_alert_set(bool enable)
+{
+    nvs_handle_t h;
+    if (nvs_open("device_levels", NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_u8(h, "battery_alert", enable);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    if (err != ESP_OK) return false;
+    alerts = enable;
+    warned = false;
+    low_samples = 0;
+    if (!enable && banner) lv_obj_delete(banner);
+    return true;
+}
+
+static void banner_deleted(lv_event_t *event) { banner = NULL; }
+
+static void low_battery(int pct)
+{
+    if (!alerts || pct < 0 || pct > 15) {
+        low_samples = 0;
+        if (pct >= 20) warned = false;
+        return;
+    }
+    if (low_samples < 3) ++low_samples;
+    if (low_samples < 3 || warned || banner || video_movie_active() ||
+        lv_obj_get_child_count(lv_layer_top()) || lv_display_get_inactive_time(NULL) >= 59000) return;
+    banner = lv_label_create(lv_layer_top());
+    lv_obj_set_style_text_font(banner, talk_font(), 0);
+    lv_obj_set_style_bg_opa(banner, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_color(banner, lv_color_hex(UI_ACCENT), 0);
+    lv_obj_set_style_text_color(banner, lv_color_white(), 0);
+    lv_obj_set_style_pad_all(banner, 9, 0);
+    lv_label_set_text_fmt(banner, "电量约 %d%%，请充电", pct);
+    lv_obj_align(banner, LV_ALIGN_TOP_MID, 0, 4);
+    lv_obj_add_event_cb(banner, banner_deleted, LV_EVENT_DELETE, NULL);
+    lv_obj_delete_delayed(banner, 7000);
+    warned = true;
+}
+
 void battery_init(void)
 {
+    nvs_handle_t h;
+    if (nvs_open("device_levels", NVS_READONLY, &h) == ESP_OK) {
+        uint8_t enabled = 0;
+        if (nvs_get_u8(h, "battery_alert", &enabled) == ESP_OK) alerts = enabled == 1;
+        nvs_close(h);
+    }
     adc_unit_t unit;
     esp_err_t err = adc_oneshot_io_to_channel(8, &unit, &channel);
     if (err == ESP_OK) {
@@ -62,15 +117,16 @@ static void sample(void)
     int total = 0, low = 4096, high = 0, mv = 0;
     for (int i = 0; i < 16; ++i) {
         int raw;
-        if (adc_oneshot_read(adc, channel, &raw) != ESP_OK) { filtered_mv = 0; return; }
+        if (adc_oneshot_read(adc, channel, &raw) != ESP_OK) { filtered_mv = 0; low_samples = 0; return; }
         total += raw;
         if (raw < low) low = raw;
         if (raw > high) high = raw;
     }
-    if (adc_cali_raw_to_voltage(calibration, (total-low-high)/14, &mv) != ESP_OK) { filtered_mv = 0; return; }
+    if (adc_cali_raw_to_voltage(calibration, (total-low-high)/14, &mv) != ESP_OK) { filtered_mv = 0; low_samples = 0; return; }
     mv *= 2; // R14 and R15 are both 100 kOhm.
     if (mv < 2700 || mv > 4350) filtered_mv = 0;
     else filtered_mv = filtered_mv ? (3*filtered_mv + mv + 2)/4 : mv;
+    low_battery(filtered_mv ? percent(filtered_mv) : -1);
     if (now >= next_log) {
         ESP_LOGI("battery", "BAT %d mV, estimated %d%%", mv, filtered_mv ? percent(filtered_mv) : -1);
         next_log = now + 30000000;
